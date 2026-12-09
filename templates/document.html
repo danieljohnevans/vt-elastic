@@ -25,7 +25,7 @@
         <h4>View in Context Not Available Yet for this Paper.</h4>
         <div class="col-md-6">
                 {% for paragraph in paragraphs %}
-                    {% set highlighted_paragraph = paragraph|replace(search_term, '<strong>' + search_term + '</strong>')|safe %}
+                    {% set highlighted_paragraph = (paragraph|replace(search_term, '<strong>' + search_term + '</strong>') if search_term else paragraph)|safe %}
                 <p>{{ highlighted_paragraph }}</p>
                 {% endfor %}
             </div>

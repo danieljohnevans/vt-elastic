@@ -156,17 +156,6 @@
 
                             {% set cluster_size = cluster_aggregation['Cluster'] %}
 
-                            {% set sorted_cluster = sorted_cluster %}
-
-                            
-
-<!-- 
-                            <ul>
-                                {% for cluster_id, cluster_data in sorted_cluster %}
-                                    <li>Cluster ID: {{ cluster_id }} - Doc Count: {{ cluster_data['doc_count'] }}</li>
-                                {% endfor %}
-                            </ul> -->
-                            
                             <div data-doc-count="{{cluster_size[k]['doc_count']}}">
                             <a href="{{ url_for('get_cluster', cluster_id=k, search_term=query) }}">
                                 <div class="d-flex justify-content-between align-items-center">

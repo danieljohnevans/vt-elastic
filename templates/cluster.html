@@ -44,7 +44,7 @@
     {% if open[index] == "true" %}
     <div class="col-md-6">
         {% for paragraph in paragraphs[index] %}
-            {% set highlighted_paragraph = paragraph |replace(search_term, '<b>' + search_term + '</b>')|safe %}
+            {% set highlighted_paragraph = (paragraph |replace(search_term, '<b>' + search_term + '</b>') if search_term else paragraph)|safe %}
             <p>{{ highlighted_paragraph }}</p>
 
         {% endfor %}
