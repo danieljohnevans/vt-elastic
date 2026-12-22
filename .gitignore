@@ -2,7 +2,7 @@
 __pycache__/
 *.py[cod]
 *$py.class
-
+IMPROVEMENT_PLAN.md
 # C extensions
 *.so
 
