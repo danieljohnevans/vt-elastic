@@ -92,8 +92,10 @@ document.addEventListener("DOMContentLoaded", async function () {
   ).join(' ');
   const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
 
-  function showViewerMessage(text) {
+  function showViewerMessage(text, kind = 'image') {
+    if (messageEl.textContent === text && !messageEl.classList.contains('d-none')) return;
     messageEl.textContent = text;
+    messageEl.dataset.kind = kind;
     messageEl.classList.remove('d-none');
   }
 
@@ -228,10 +230,14 @@ document.addEventListener("DOMContentLoaded", async function () {
   const seqOf = (c, i) => (typeof c.vt_seq === 'number' ? c.vt_seq : (isCA ? i + 1 : i));
   const seqByCanvas = {};
   const dimsByCanvas = {};
+  const imageServiceByCanvas = {};
   canvases.forEach((c, i) => {
     const id = canvasIdOf(c);
     if (!id) return;
     seqByCanvas[id] = seqOf(c, i);
+    const body = c.items?.[0]?.items?.[0]?.body;
+    const svc = (Array.isArray(body?.service) ? body.service[0] : body?.service) || c.images?.[0]?.resource?.service;
+    if (svc) imageServiceByCanvas[id] = String(svc.id || svc['@id'] || '').replace(/\/info\.json$/, '').replace(/\/$/, '');
     const res = c.images?.[0]?.resource;
     dimsByCanvas[id] = { width: c.width || res?.width || 0, height: c.height || res?.height || 0 };
   });
@@ -254,6 +260,9 @@ document.addEventListener("DOMContentLoaded", async function () {
     id: 'reprints-translation',
     config: { translations: { en: { annotations: 'Explore reprints on this page' } } },
   };
+  // Mirador's own error box only says "An error occurred"; we explain image problems above
+  // the viewer instead (see the image check in the store subscription below).
+  const QuietErrorsPlugin = { target: 'ErrorDialog', mode: 'wrap', component: () => null };
 
   const instance = Mirador.viewer({
     id: viewerId,
@@ -281,7 +290,7 @@ document.addEventListener("DOMContentLoaded", async function () {
         },
       },
     },
-  }, [ReprintsTranslationPlugin]);
+  }, [ReprintsTranslationPlugin, QuietErrorsPlugin]);
 
   const windowId = await new Promise((resolve) => {
     let done = false;
@@ -352,6 +361,19 @@ document.addEventListener("DOMContentLoaded", async function () {
     const state = instance.store.getState();
     const win = state.windows?.[windowId];
     if (!win) return;
+
+    // The page image couldn't be loaded (LOC's image server limits how many requests this
+    // site may send; when it's over the limit it blocks us for up to an hour).
+    const service = imageServiceByCanvas[win.canvasId];
+    const info = service && Object.entries(state.infoResponses || {})
+      .find(([infoId]) => infoId.replace(/\/info\.json$/, '').replace(/\/$/, '') === service)?.[1];
+    if (info && info.error && !info.isFetching) {
+      showViewerMessage("This page's image can't be loaded right now: the Library of Congress image "
+        + "server is limiting requests from this site. The boxes and the reprint lists still work; "
+        + "please try the image again later.");
+    } else if (info && info.json && !messageEl.classList.contains('d-none') && messageEl.dataset.kind === 'image') {
+      messageEl.classList.add('d-none');
+    }
 
     // Page changed: load that page's boxes and its list of reprinted texts.
     if (win.canvasId && win.canvasId !== lastCanvasId) {

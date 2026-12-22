@@ -11,6 +11,7 @@ import hashlib
 import pathlib
 import tempfile
 import threading
+import fcntl
 import time
 from functools import lru_cache
 import json
@@ -775,7 +776,7 @@ _LOC_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 _LOC_TILE_PREFIX = "https://tile.loc.gov/image-services/iiif/"
 _LOC_IMAGE_CACHE = pathlib.Path(os.getenv("LOC_IMAGE_CACHE", "/tmp/loc-image-cache"))
 _LOC_IMAGE_CACHE.mkdir(parents=True, exist_ok=True)
-_LOC_IMAGE_CACHE_MAX_BYTES = int(os.getenv("LOC_IMAGE_CACHE_MAX_MB", "1024")) * 1024 * 1024
+_LOC_IMAGE_CACHE_MAX_BYTES = int(os.getenv("LOC_IMAGE_CACHE_MAX_MB", "4096")) * 1024 * 1024
 _CACHE_PRUNE_INTERVAL = 600  # seconds between size checks
 _cache_prune_lock = threading.Lock()
 _cache_pruned_at = 0.0
@@ -844,7 +845,7 @@ def _maybe_prune_cache() -> None:
                     st = entry.stat()
                 except OSError:
                     continue
-                if entry.is_file():
+                if entry.is_file() and not entry.name.startswith(".loc-"):
                     entries.append((st.st_mtime, st.st_size, entry.path))
                     total += st.st_size
         if total <= _LOC_IMAGE_CACHE_MAX_BYTES:
@@ -995,45 +996,112 @@ def ca_manifest(lccn, date, ed):
     return resp
 
 
-# When tile.loc.gov says "slow down" (429/503), stop asking for a while instead of
-# retrying into a longer block; cached tiles keep being served.
-_loc_backoff_until = 0.0
-_LOC_BACKOFF_DEFAULT = 300
-_LOC_BACKOFF_MAX = 3600
+# ---- Staying inside LOC's rate limit ---------------------------------------------
+# LOC allows Image Services 150 requests per minute per IP and blocks an IP that goes
+# over for an hour (loc.gov/apis/json-and-yaml/working-within-limits/). Every visitor's
+# page tiles and thumbnails come through this server's one IP, so upstream requests share
+# a per-minute budget across all worker processes (a small locked file in the cache
+# directory), and after a 429 every process waits out the block instead of extending it.
+LOC_MAX_PER_MINUTE = int(os.getenv("LOC_MAX_PER_MINUTE", "120"))
+_LOC_BLOCK_SECONDS = 3600
+_LOC_SLOT_WAIT = 3.0  # seconds a request may wait for room in the budget
+_LOC_STATE_FILE = _LOC_IMAGE_CACHE / ".loc-rate.json"
 
 
-def _loc_backoff_remaining() -> int:
-    return max(0, int(_loc_backoff_until - time.time()))
+def _with_loc_state(update):
+    """Run update(state, now) on the shared LOC request state under an exclusive lock."""
+    with open(_LOC_STATE_FILE, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            f.seek(0)
+            raw = f.read()
+            try:
+                state = json.loads(raw) if raw else {}
+            except ValueError:
+                state = {}
+            result, changed = update(state, time.time())
+            if changed:
+                f.seek(0)
+                f.truncate()
+                f.write(json.dumps(state))
+            return result
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
-def _note_loc_throttle(resp) -> None:
-    global _loc_backoff_until
+def _loc_blocked_for() -> int:
+    """Seconds left on a known LOC block (0 if none)."""
     try:
-        wait = int(resp.headers.get("Retry-After", _LOC_BACKOFF_DEFAULT))
+        return _with_loc_state(lambda st, now: (max(0, int(st.get("blocked_until", 0) - now)), False))
+    except OSError:
+        return 0
+
+
+def _take_loc_slot() -> bool:
+    """Reserve one upstream request in the shared per-minute budget (waits briefly)."""
+    deadline = time.time() + _LOC_SLOT_WAIT
+
+    def take(st, now):
+        if st.get("blocked_until", 0) > now:
+            return ("blocked", 0), False
+        recent = [t for t in st.get("recent", []) if now - t < 60]
+        if len(recent) < LOC_MAX_PER_MINUTE:
+            st["recent"] = recent + [now]
+            return ("ok", 0), True
+        st["recent"] = recent
+        return ("full", 60 - (now - min(recent)) + 0.05), True
+
+    while True:
+        try:
+            status, wait = _with_loc_state(take)
+        except OSError:
+            return True   # can't coordinate; don't break images over it
+        if status == "ok":
+            return True
+        if status == "blocked" or time.time() + wait > deadline:
+            return False
+        time.sleep(wait)
+
+
+def _note_loc_block(resp) -> None:
+    try:
+        wait = int(resp.headers.get("Retry-After", _LOC_BLOCK_SECONDS))
     except (TypeError, ValueError):
-        wait = _LOC_BACKOFF_DEFAULT
-    _loc_backoff_until = time.time() + min(max(wait, 30), _LOC_BACKOFF_MAX)
+        wait = _LOC_BLOCK_SECONDS
+    wait = min(max(wait, 60), _LOC_BLOCK_SECONDS)
+
+    def block(st, now):
+        st["blocked_until"] = max(st.get("blocked_until", 0), now + wait)
+        return None, True
+    try:
+        _with_loc_state(block)
+    except OSError:
+        pass
     app.logger.warning("tile.loc.gov returned %s; pausing LOC requests for %ss", resp.status_code, wait)
 
 
 def _loc_unavailable():
     resp = make_response(jsonify({"error": "LOC image server is rate-limiting us; try again shortly"}), 503)
-    resp.headers["Retry-After"] = str(_loc_backoff_remaining() or _LOC_BACKOFF_DEFAULT)
+    resp.headers["Retry-After"] = str(_loc_blocked_for() or 30)
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
 
 def _fetch_loc(url: str, headers: dict, timeout: int):
-    """GET from tile.loc.gov; returns the response, or None while throttled/after a 429."""
-    if _loc_backoff_remaining():
+    """GET from tile.loc.gov inside the shared budget; None when blocked or over budget."""
+    if not _take_loc_slot():
         return None
     r = requests.get(url, timeout=timeout, headers=headers)
     if r.status_code in (429, 503):
-        _note_loc_throttle(r)
+        _note_loc_block(r)
         return None
     r.raise_for_status()
     return r
+
+
+# Bigger tiles than LOC advertises (512px): about 4x fewer requests per page view.
+_VIEWER_TILE_SIZE = int(os.getenv("LOC_TILE_SIZE", "1024"))
 
 
 @app.get("/loc-image/<path:rest>")
@@ -1078,6 +1146,9 @@ def loc_image(rest):
         proxy_id = f"{_external_base()}/loc-image/{service_id}"
         info["@id"] = proxy_id
         info["id"] = proxy_id
+        if _VIEWER_TILE_SIZE and info.get("tiles"):
+            info["tiles"] = [{**t, "width": max(int(t.get("width") or 0), _VIEWER_TILE_SIZE)}
+                             for t in info["tiles"]]
         resp = make_response(jsonify(info))
         resp.headers["Content-Type"] = "application/json"
         resp.headers["Access-Control-Allow-Origin"] = "*"

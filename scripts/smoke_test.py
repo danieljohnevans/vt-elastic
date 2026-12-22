@@ -219,6 +219,14 @@ def main():
     check("CA manifest is built from the index", resp.status_code == 200 and pages == [1, 2, 3, 4],
           f"status {resp.status_code}, pages {pages}")
 
+    resp, body = get("/loc-image/service:ndnp:idhi:batch_idhi_bronte_ver01:data:sn89055016:00295869446:1863102001:0025/info.json")
+    if resp.status_code == 503:
+        skip("viewer asks LOC for 1024px tiles", "LOC is rate-limiting this machine")
+    else:
+        tiles = (resp.get_json(silent=True) or {}).get("tiles") or [{}]
+        check("viewer asks LOC for 1024px tiles", resp.status_code == 200 and tiles[0].get("width", 0) >= 1024,
+              f"status {resp.status_code}, tiles {tiles}")
+
     resp, body = get(f"/cluster-preview/{BIG_CLUSTER}.json?exclude={ca_id}")
     preview = resp.get_json(silent=True) or {}
     samples = preview.get("samples", [])
