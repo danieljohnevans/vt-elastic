@@ -1,0 +1,8 @@
+User-agent: *
+Disallow: /?
+Disallow: /*download_csv
+Disallow: /annotations/
+Disallow: /page-reprints/
+Disallow: /loc-image/
+Disallow: /ca-manifest/
+Crawl-delay: 5

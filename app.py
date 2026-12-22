@@ -1,5 +1,5 @@
 import re, requests, urllib.parse
-from flask import Flask, render_template, request, Response, url_for, jsonify, make_response, abort, stream_with_context
+from flask import Flask, render_template, request, Response, url_for, jsonify, make_response, abort, stream_with_context, send_from_directory
 from elasticsearch import ApiError, BadRequestError, ConnectionTimeout, NotFoundError, TransportError
 from markupsafe import Markup, escape
 
@@ -75,17 +75,10 @@ def health():
 
 @app.get("/robots.txt")
 def robots_txt():
-    body = (
-        "User-agent: *\n"
-        "Disallow: /?\n"
-        "Disallow: /*download_csv\n"
-        "Disallow: /annotations/\n"
-        "Disallow: /page-reprints/\n"
-        "Disallow: /loc-image/\n"
-        "Disallow: /ca-manifest/\n"
-        "Crawl-delay: 5\n"
-    )
-    return Response(body, mimetype="text/plain")
+    # The rules live in robots.txt at the repo root. On Reclaim, Apache serves that same
+    # file directly (an `Alias /robots.txt` in /etc/httpd/conf.d/wsgi.conf), so keep the
+    # file, not this route, as the single source.
+    return send_from_directory(app.root_path, "robots.txt", mimetype="text/plain")
 
 
 # ---- Highlighting search terms in OCR text (cluster and document pages) -------
