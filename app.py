@@ -66,6 +66,20 @@ def _get_document_or_404(doc_id):
         abort(404)
 
 
+# Crawlers may index cluster and document pages, but the viewer's data and image
+# endpoints are for people: each crawler request there costs LOC rate-limit budget
+# (150 image requests/min for the whole site) or Elasticsearch queries. Baidu's
+# JavaScript-running crawler (Baiduspider-render) was loading viewers ~1,800 times an hour.
+_BOT_UA_RE = re.compile(r"bot|spider|crawl|slurp", re.IGNORECASE)
+_PEOPLE_ONLY_ENDPOINTS = {"loc_image", "ca_manifest", "cluster_preview", "annotations_for_doc", "page_reprints"}
+
+
+@app.before_request
+def keep_crawlers_out_of_viewer_endpoints():
+    if request.endpoint in _PEOPLE_ONLY_ENDPOINTS and _BOT_UA_RE.search(request.headers.get("User-Agent", "")):
+        return Response("Not available to crawlers; see /robots.txt\n", status=403, mimetype="text/plain")
+
+
 @app.get("/health")
 def health():
     if es.ping():
