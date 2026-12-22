@@ -226,6 +226,15 @@ def main():
     check("CA manifest is built from the index", resp.status_code == 200 and pages == [1, 2, 3, 4],
           f"status {resp.status_code}, pages {pages}")
 
+    def first_image_service(r):
+        items = (r.get_json(silent=True) or {}).get("items") or [{}]
+        return items[0].get("items", [{}])[0].get("items", [{}])[0].get("body", {}).get("service", [{}])[0].get("id", "")
+    check("default manifest serves images through our proxy",
+          "/loc-image/service:" in first_image_service(resp))
+    resp, body = get("/ca-manifest/sn89055016/1863-10-20/1.json?images=direct")
+    check("?images=direct manifest points browsers straight at LOC",
+          first_image_service(resp).startswith("https://tile.loc.gov/image-services/iiif/service:"))
+
     resp, body = get("/loc-image/service:ndnp:idhi:batch_idhi_bronte_ver01:data:sn89055016:00295869446:1863102001:0025/info.json")
     if resp.status_code == 503:
         skip("viewer asks LOC for 1024px tiles", "LOC is rate-limiting this machine")
@@ -239,7 +248,8 @@ def main():
     samples = preview.get("samples", [])
     check("reprint panel data",
           resp.status_code == 200 and preview.get("witnesses") == total and 0 < len(samples) <= 4
-          and all(x["thumb"].startswith("/loc-image/service:") for x in samples)
+          and all(x["thumb"].startswith("https://tile.loc.gov/image-services/iiif/service:") for x in samples)
+          and all(x["thumb_proxy"].startswith("/loc-image/service:") for x in samples)
           and all(ca_id not in x["doc_url"] for x in samples),
           f"status {resp.status_code}, {len(samples)} samples")
 

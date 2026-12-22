@@ -810,6 +810,11 @@ _CANONICAL_BASE_URL = os.getenv("CANONICAL_BASE_URL", "").strip().rstrip("/")
 # Cached manifests store this placeholder instead of a host; the real base is filled in
 # per response, so one request with a spoofed Host can't poison the cache for everyone.
 _BASE_PLACEHOLDER = "__VT_BASE__"
+# ...and one for where page images come from: tile.loc.gov directly (?images=direct, each
+# visitor's browser then uses its own LOC allowance) or our /loc-image proxy (the default,
+# for browsers LOC won't serve).
+_IMAGES_PLACEHOLDER = "__VT_IMAGES__"
+_SELF_PLACEHOLDER = "__VT_SELF__"
 
 
 def _external_base() -> str:
@@ -931,20 +936,20 @@ def _issue_canvases(pages: dict) -> list:
     return canvases
 
 
-def build_issue_manifest(lccn: str, date_str: str, ed: str, self_url: str, proxy_base: str):
+def build_issue_manifest(lccn: str, date_str: str, ed: str, self_url: str, images_base: str):
     """
     IIIF Presentation v3 manifest for a Chronicling America issue, built from our own
     index (each witness stores its page's IIIF service id, p1iiif, and pixel size).
     LOC's item API (?fo=json) rate-limits this server (HTTP 429), so we no longer call it.
     Each canvas carries `vt_seq`, the issue page number the viewer uses to look up boxes.
-    Image services point at our /loc-image proxy (browsers can't reach tile.loc.gov).
+    Image services start with `images_base` (tile.loc.gov or our /loc-image proxy).
     Returns None if the index has no pages for the issue.
     """
     title, pages = es.get_issue_pages(f"/lccn/{lccn}", date_str, ed)
     canvases = []
     for seq, service_id, w, h in _issue_canvases(pages):
         canvas_id = f"{_LOC_TILE_PREFIX}{service_id}/canvas"
-        image_base = f"{proxy_base}/{service_id}"
+        image_base = f"{images_base}/{service_id}"
         canvases.append({
             "id": canvas_id,
             "type": "Canvas",
@@ -991,11 +996,12 @@ def build_issue_manifest(lccn: str, date_str: str, ed: str, self_url: str, proxy
 def ca_manifest(lccn, date, ed):
     """
     Serve a self-hosted IIIF manifest for a Chronicling America issue, built from our
-    index and disk-cached. The cached copy holds a placeholder instead of our hostname
-    (see _BASE_PLACEHOLDER).
+    index and disk-cached. The cached copy holds placeholders for our hostname, its own URL
+    and the image source; `?images=direct` points the images at tile.loc.gov, otherwise at
+    our /loc-image proxy.
     """
     cache_file = _LOC_IMAGE_CACHE / (
-        hashlib.sha256(f"manifest-v3:{lccn}:{date}:{ed}".encode("utf-8")).hexdigest()
+        hashlib.sha256(f"manifest-v4:{lccn}:{date}:{ed}".encode("utf-8")).hexdigest()
         + ".manifest.json"
     )
 
@@ -1003,8 +1009,7 @@ def ca_manifest(lccn, date, ed):
     manifest_text = cached.decode("utf-8") if cached else None
 
     if manifest_text is None:
-        self_url = _BASE_PLACEHOLDER + url_for("ca_manifest", lccn=lccn, date=date, ed=ed)
-        manifest = build_issue_manifest(lccn, date, ed, self_url, f"{_BASE_PLACEHOLDER}/loc-image")
+        manifest = build_issue_manifest(lccn, date, ed, _SELF_PLACEHOLDER, _IMAGES_PLACEHOLDER)
         if manifest is None:
             resp = make_response(jsonify({"error": "no pages for this issue in the index"}), 404)
             resp.headers["Access-Control-Allow-Origin"] = "*"
@@ -1012,7 +1017,14 @@ def ca_manifest(lccn, date, ed):
         manifest_text = json.dumps(manifest)
         _cache_put(cache_file, manifest_text.encode("utf-8"))
 
-    resp = make_response(manifest_text.replace(_BASE_PLACEHOLDER, _external_base()))
+    base = _external_base()
+    direct = request.args.get("images") == "direct"
+    self_url = base + url_for("ca_manifest", lccn=lccn, date=date, ed=ed, images="direct" if direct else None)
+    images_base = _LOC_TILE_PREFIX.rstrip("/") if direct else f"{base}/loc-image"
+    body = (manifest_text.replace(_SELF_PLACEHOLDER, self_url)
+            .replace(_IMAGES_PLACEHOLDER, images_base)
+            .replace(_BASE_PLACEHOLDER, base))
+    resp = make_response(body)
     resp.headers["Content-Type"] = "application/json"
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Cache-Control"] = "public, max-age=86400"
@@ -1208,9 +1220,10 @@ _PAGE_IMAGE_RE = re.compile(
     r"^(service:[^/]+)/(?:pct:([\d.]+),([\d.]+),([\d.]+),([\d.]+)/)?")
 
 
-def _thumbnail_url(doc: dict, width: int = 300):
+def _thumbnail_path(doc: dict, width: int = 300):
     """
-    A small clipping of a witness, via our image proxy, or None for non-LOC images: a 4:5
+    The IIIF request (service id + region + size) for a small clipping of a witness, or
+    None for non-LOC images: a 4:5
     portrait starting at the top-left of the text, so short texts show what follows them
     and column-long ones are cut, like a newspaper clipping.
 
@@ -1239,7 +1252,7 @@ def _thumbnail_url(doc: dict, width: int = 300):
     aspect = float(page_w) / float(page_h) if page_w and page_h else 0.75
     h = min(w * 1.25 * aspect, 100.0 - y)
     region = "pct:" + ",".join(f"{v:.4f}".rstrip("0").rstrip(".") for v in (x, y, w, h))
-    return url_for("loc_image", rest=f"{service_id}/{region}/{width},/0/default.jpg")
+    return f"{service_id}/{region}/{width},/0/default.jpg"
 
 
 @app.get("/cluster-preview/<int(signed=True):cluster_id>.json")
@@ -1261,7 +1274,7 @@ def cluster_preview(cluster_id):
 
     samples, seen = [], set()
     for d in candidates:
-        thumb = _thumbnail_url(d)
+        thumb = _thumbnail_path(d)
         paper_day = (d.get("source"), (d.get("date") or "")[:10])
         if not thumb or paper_day in seen:      # one clipping per paper and day
             continue
@@ -1270,7 +1283,10 @@ def cluster_preview(cluster_id):
             "source": d.get("source"),
             "place": d.get("placeOfPublication"),
             "date": (d.get("date") or "")[:10],
-            "thumb": thumb,
+            # The browser loads the clipping straight from LOC (its own allowance) and
+            # falls back to our proxy if LOC won't serve it.
+            "thumb": _LOC_TILE_PREFIX + thumb,
+            "thumb_proxy": url_for("loc_image", rest=thumb),
             "doc_url": url_for("get_document", id=d["_es_id"]),
         })
         if len(samples) == 4:
