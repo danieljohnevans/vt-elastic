@@ -214,8 +214,7 @@ _PHASE1_FILTER_PATH = [
     "aggregations.cluster-count.buckets.best_score.value",
     "aggregations.corpus-agg.buckets.key",
     "aggregations.corpus-agg.buckets.doc_count",
-    "aggregations.open-agg.buckets.key",
-    "aggregations.open-agg.buckets.doc_count",
+    "aggregations.corpus-agg.buckets.open_docs.doc_count",
     "aggregations.cluster-total.value",
 ]
 
@@ -258,9 +257,8 @@ def handle_search():
         first_year, last_year = filters['year']
         filter_clauses.append({"range": {"date": {"gte": f"{first_year}-01-01", "lte": f"{last_year}-12-31"}}})
     if 'collection' in filters:
-        filter_clauses.append({"term": {"corpus.keyword": filters['collection']}})
-    if 'access' in filters:
-        filter_clauses.append({"term": {"open.keyword": "true" if filters['access'] == 'open' else "false"}})
+        codes = COLLECTION_GROUPS.get(filters['collection'], (filters['collection'],))
+        filter_clauses.append({"terms": {"corpus.keyword": list(codes)}})
 
     # ---- Phase 1: cheap aggregations -------------------------------------
     # Facets + the FULL list of matching clusters (key, matching count, total
@@ -280,8 +278,8 @@ def handle_search():
     phase1_aggs = {
         'category-agg': {'terms': {'field': 'topdiv.keyword', 'size': 50}},
         'year-agg': {'date_histogram': {'field': 'date', 'calendar_interval': 'year', 'format': 'yyyy'}},
-        'corpus-agg': {'terms': {'field': 'corpus.keyword', 'size': 50}},
-        'open-agg': {'terms': {'field': 'open.keyword', 'size': 5}},
+        'corpus-agg': {'terms': {'field': 'corpus.keyword', 'size': 50},
+                       'aggs': {'open_docs': {'filter': {'term': {'open.keyword': 'true'}}}}},
         'cluster-total': {'cardinality': {'field': 'cluster', 'precision_threshold': 40000}},
         'cluster-count': {
             'terms': {'field': 'cluster', 'order': {'_count': 'desc'}, 'size': MAX_CLUSTERS},
@@ -318,9 +316,7 @@ def handle_search():
             b['key_as_string']: b['doc_count']
             for b in _agg_buckets(results, 'year-agg') if b['doc_count'] > 0
         },
-        'Collection': {b['key']: b['doc_count'] for b in _agg_buckets(results, 'corpus-agg')},
-        'Access': {b['key']: b['doc_count'] for b in _agg_buckets(results, 'open-agg')
-                   if b['key'] in ('true', 'false')},
+        'Collection': _collection_facet(_agg_buckets(results, 'corpus-agg')),
     }
     cluster_estimate = int(((results.get('aggregations') or {}).get('cluster-total') or {}).get('value') or 0)
 
@@ -619,7 +615,6 @@ FILTER_TOKENS = {
     'year':       r"\byear:(\d{4})(?:\s*-\s*(\d{4}))?",
     'cluster':    r"cluster:'(\d+)'",
     'collection': r"\bcollection:([\w-]+)",
-    'access':     r"\baccess:(open|proprietary)\b",
     'id':         r'\bid:"([^"]+)"|\bid:(\S+)',
 }
 
@@ -649,6 +644,11 @@ COLLECTION_NAMES = {
 }
 
 
+# Collections offered as one filter: `collection:ca` covers every Chronicling America code.
+COLLECTION_GROUPS = {'ca': ('ca', 'ca-new', 'acdc', 'gtr')}
+_COLLECTION_GROUP_OF = {code: group for group, codes in COLLECTION_GROUPS.items() for code in codes}
+
+
 def collection_name(code):
     return COLLECTION_NAMES.get(code, code)
 
@@ -674,10 +674,6 @@ def extract_filters(query):
     if m:
         filters['collection'] = m.group(1)
 
-    m = re.search(FILTER_TOKENS['access'], query)
-    if m:
-        filters['access'] = m.group(1)
-
     m = re.search(FILTER_TOKENS['id'], query)
     if m:
         filters['id'] = m.group(1) or m.group(2)
@@ -693,6 +689,21 @@ def extract_filters(query):
     return filters, parsed_query
 
 
+def _collection_facet(buckets) -> dict:
+    """
+    {collection: matching reprints}, most first. The Chronicling America codes are merged
+    into one entry (COLLECTION_GROUPS), and proprietary collections (Gale, ProQuest,
+    The Times...) aren't offered: only collections with an open matching reprint are listed.
+    """
+    counts, open_counts = {}, {}
+    for b in buckets:
+        key = _COLLECTION_GROUP_OF.get(b['key'], b['key'])
+        counts[key] = counts.get(key, 0) + b['doc_count']
+        open_counts[key] = open_counts.get(key, 0) + (b.get('open_docs') or {}).get('doc_count', 0)
+    shown = [(k, n) for k, n in counts.items() if open_counts[k] > 0]
+    return dict(sorted(shown, key=lambda kv: -kv[1]))
+
+
 def _without_filter(query: str, kind: str) -> str:
     return re.sub(r'\s+', ' ', re.sub(FILTER_TOKENS[kind], ' ', query)).strip()
 
@@ -704,7 +715,6 @@ def with_filter(query: str, kind: str, value) -> str:
         'location': f"location:'{value}'",
         'year': f"year:{value}",
         'collection': f"collection:{value}",
-        'access': f"access:{value}",
     }[kind]
     return f"{token} {_without_filter(query or '', kind)}".strip()
 
@@ -715,12 +725,11 @@ def _filter_chips(query: str, filters: dict) -> list:
         'location': lambda v: f"Location: {v}",
         'year': lambda v: f"Year: {v[0]}" if v[0] == v[1] else f"Years: {v[0]}–{v[1]}",
         'collection': lambda v: f"Collection: {collection_name(v)}",
-        'access': lambda v: "Open access only" if v == 'open' else "Proprietary only",
         'cluster': lambda v: f"Cluster: {v}",
         'id': lambda v: f"ID: {v}",
     }
     return [{'label': labels[kind](filters[kind]), 'query': _without_filter(query, kind)}
-            for kind in ('location', 'year', 'collection', 'access', 'cluster', 'id') if kind in filters]
+            for kind in ('location', 'year', 'collection', 'cluster', 'id') if kind in filters]
 
 
 

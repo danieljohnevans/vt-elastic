@@ -26,7 +26,7 @@
       <li>Words are combined with AND. Use <code>OR</code>, <code>NOT</code> (or <code>-word</code>) and parentheses for alternatives and exclusions.</li>
       <li><code>temper*</code> matches words starting with "temper" (at least three letters before <code>*</code>); <code>wom?n</code> matches any one letter.</li>
       <li><code>pledge~1</code> also matches words one letter off, such as the OCR error "pledgc" (the first two letters must match).</li>
-      <li>Filters: <code>year:1850</code> or <code>year:1840-1860</code>, <code>location:'Ohio'</code>, <code>collection:trove</code>, <code>access:open</code>, <code>cluster:'1234'</code>. The lists beside the results add these for you, and the × on each filter removes it.</li>
+      <li>Filters: <code>year:1850</code> or <code>year:1840-1860</code>, <code>location:'Ohio'</code>, <code>collection:trove</code>, <code>cluster:'1234'</code>. The lists beside the results add these for you, and the × on each filter removes it.</li>
       <li>If a search can't be read as advanced syntax (for example an unclosed quote), we search for its words instead.</li>
     </ul>
   </details>
@@ -76,16 +76,6 @@
                                     <input type="hidden" name="sort_by" value="{{ sort_by }}">
                                     <button type="submit" class="btn btn-link btn-sm text-start"{% if aggs[agg]|length == 1 %} disabled{% endif %}>
                                         {{ collection_names.get(key, key) }} ({{ "{:,}".format(count) }})
-                                    </button>
-                                </form>
-                            {% endfor %}
-                        {% elif agg|lower == 'access' %}
-                            {% for key, count in aggs[agg].items() %}
-                                <form method="GET">
-                                    <input type="hidden" name="query" value="{{ with_filter(query, 'access', 'open' if key == 'true' else 'proprietary') }}">
-                                    <input type="hidden" name="sort_by" value="{{ sort_by }}">
-                                    <button type="submit" class="btn btn-link btn-sm text-start"{% if aggs[agg]|length == 1 %} disabled{% endif %}>
-                                        {{ 'Open access' if key == 'true' else 'Proprietary' }} ({{ "{:,}".format(count) }})
                                     </button>
                                 </form>
                             {% endfor %}

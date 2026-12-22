@@ -115,7 +115,7 @@ def main():
 
     for q, chip in [("year:1840-1860 raven", "Years: 1840–1860"),
                     ("collection:trove raven", "Collection: Trove (Australia)"),
-                    ("access:open raven", "Open access only")]:
+                    ("collection:ca raven", "Collection: Chronicling America")]:
         resp, body = get("/", query_string={"query": q})
         check(f"filter {q.split()[0]!r} applies and shows a removable chip",
               resp.status_code == 200 and f">{chip} <span".encode() in body and b"Showing clusters" in body,
@@ -123,6 +123,13 @@ def main():
 
     resp, body = get("/?query=raven")
     check("broad search explains the 10,000-cluster limit", b"matches about" in body)
+    hidden = [name for name in (b"Gale 19th-Century", b"Gale British Library", b"ProQuest American",
+                                b"Times Digital Archive") if name in body]
+    check("collection filter hides proprietary collections",
+          b"Chronicling America (" in body and not hidden, f"shown: {hidden}")
+    check("Chronicling America codes are one collection filter",
+          body.count(b"Chronicling America (") == 1 and b"(acdc)" not in body and b"(ca-new)" not in body)
+    check("no Access filter", b'id="heading-Access"' not in body)
     resp, body = get("/?query=raven&sort_by=best")
     check("best-match sort works", resp.status_code == 200 and b"Showing clusters" in body,
           f"status {resp.status_code}")
