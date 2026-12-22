@@ -1,0 +1,74 @@
+/*
+ * Site header, matched to viraltexts.org (Beautiful Jekyll classic on Bootstrap 3):
+ * 15px side gutters, #F5F5F5 bar with a 1px #EAEAEA rule, 20px above and below on
+ * screens 768px and wider, menu collapsing below 768px, content starting 30-40px under the bar.
+ * Loaded after beautifuljekyll.css, whose colour variables are unrendered Jekyll Liquid.
+ */
+.navbar-custom {
+  background-color: #F5F5F5;
+  border-bottom: 1px solid #EAEAEA;
+  font-family: 'Open Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  margin-bottom: 0;
+}
+.navbar-custom > .container-fluid {
+  padding-left: 15px;
+  padding-right: 15px;
+}
+.navbar-custom .navbar-brand {
+  font-size: 18px;
+  line-height: 20px;
+  padding-top: 15px;
+  padding-bottom: 15px;
+}
+.navbar-custom .navbar-nav .nav-item {
+  font-size: 12px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+.navbar-custom .navbar-brand,
+.navbar-custom .navbar-nav .nav-link {
+  font-weight: 800;
+  color: #404040;
+}
+.navbar-custom .navbar-brand:hover,
+.navbar-custom .navbar-brand:focus,
+.navbar-custom .navbar-nav .nav-link:hover,
+.navbar-custom .navbar-nav .nav-link:focus {
+  color: #0085A1;
+}
+
+/* Collapsed menu: line the dropdown up with the 15px gutters. */
+@media (max-width: 767.98px) {
+  .navbar-custom .navbar-collapse {
+    margin: 0 -15px;
+  }
+}
+
+@media (min-width: 768px) {
+  .navbar-custom {
+    padding-top: 20px;
+    padding-bottom: 20px;
+  }
+  /* Undo the theme's collapsed-menu rules, which it applies up to 1199px. */
+  .navbar-custom .navbar-collapse {
+    border-top: 0;
+    margin: 0;
+  }
+  .navbar-custom .navbar-nav {
+    padding: 0;
+  }
+  .navbar-custom .navbar-nav .nav-link {
+    line-height: 20px;
+    padding: 15px 0 15px 15px;
+  }
+}
+
+/* Space between the header and the page, as on viraltexts.org. */
+.navbar-custom + .container {
+  margin-top: 30px;
+}
+@media (min-width: 768px) {
+  .navbar-custom + .container {
+    margin-top: 40px;
+  }
+}
