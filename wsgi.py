@@ -8,14 +8,18 @@ if APP_PATH not in sys.path:
     sys.path.append(APP_PATH)
 
 def set_permissions(path):
-    """Set the ownership and permissions for the given path."""
-    # os.system(f"sudo chown -R www-data:www-data {path}")
-
-    os.system(f"find {path} -type d -exec chmod 755 {{}} \\;")
-
-    os.system(f"find {path} -type f -exec chmod 644 {{}} \\;")
-
-    os.system(f"chmod 644 {path}/.env")
+    """Make the app readable by the web server; keep .env private to the app's own user."""
+    # One chmod per batch of files (`+`), not one process per file, and skip .git: this
+    # runs every time a worker process starts.
+    os.system(f"find {path} -path {path}/.git -prune -o -type d -exec chmod 755 {{}} +")
+    os.system(f"find {path} -path {path}/.git -prune -o -type f -exec chmod 644 {{}} +")
+    env_file = os.path.join(path, ".env")
+    try:
+        # Only tighten .env when this process owns it (and so can still read it at 0600).
+        if os.stat(env_file).st_uid == os.getuid():
+            os.chmod(env_file, 0o600)
+    except OSError:
+        pass
 
 set_permissions(APP_PATH)
 

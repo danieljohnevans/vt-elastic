@@ -1,257 +1,332 @@
 import re, requests, urllib.parse
-from flask import Flask, render_template, request, Response, redirect, url_for, jsonify, make_response, abort
+from flask import Flask, render_template, request, Response, url_for, jsonify, make_response, abort, stream_with_context
+from elasticsearch import ApiError, BadRequestError, ConnectionTimeout, NotFoundError, TransportError
+from markupsafe import Markup, escape
 
-from search import Search
+from search import Search, MAX_RESULT_WINDOW
 import csv
 import io
 import os
 import hashlib
 import pathlib
-from jinja2 import Undefined
-from pprint import pprint
-from datetime import datetime
+import tempfile
+import threading
+import time
+from functools import lru_cache
 import json
 
 
 app = Flask(__name__)
 es = Search()
 
-class CustomUndefined(Undefined):
-    def _fail_with_undefined_error(self, *args, **kwargs):
-        return redirect(url_for('index'))
 
-app.jinja_env.undefined = CustomUndefined
+@app.errorhandler(404)
+def page_not_found(e):
+    return render_template('error.html', heading="Page not found",
+                           message="We couldn't find that page, document or cluster."), 404
 
-def parse_date(date_str):
+
+@app.errorhandler(ConnectionTimeout)
+def search_timed_out(e):
+    app.logger.warning("Elasticsearch request timed out: %s", request.full_path)
+    return render_template('error.html', heading="That search took too long",
+                           message="Try a more specific search. Searches you have already run come back much faster."), 504
+
+
+@app.errorhandler(TransportError)
+def search_unavailable(e):
+    app.logger.exception("Elasticsearch unreachable")
+    return render_template('error.html', heading="Search is temporarily unavailable",
+                           message="The search index can't be reached right now. Please try again in a few minutes."), 503
+
+
+@app.errorhandler(ApiError)
+def search_api_error(e):
+    # The /es nginx proxy answers 504 itself when a query runs past its 60 s timeout.
+    status = getattr(getattr(e, "meta", None), "status", None)
+    if status == 504:
+        return search_timed_out(e)
+    if status in (502, 503):
+        return search_unavailable(e)
+    app.logger.exception("Elasticsearch error")
+    return server_error(e)
+
+
+@app.errorhandler(500)
+def server_error(e):
+    return render_template('error.html', heading="Something went wrong",
+                           message="An unexpected error occurred. Please try again."), 500
+
+
+def _get_document_or_404(doc_id):
     try:
-        return datetime.strptime(date_str, "%Y-%m-%d")
-    except (ValueError, TypeError):
+        return es.retrieve_document(doc_id)
+    except NotFoundError:
+        abort(404)
+
+
+@app.get("/health")
+def health():
+    if es.ping():
+        return Response("ok\n", mimetype="text/plain", headers={"Cache-Control": "no-store"})
+    return Response("elasticsearch unreachable\n", status=503, mimetype="text/plain",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/robots.txt")
+def robots_txt():
+    body = (
+        "User-agent: *\n"
+        "Disallow: /?\n"
+        "Disallow: /*download_csv\n"
+        "Disallow: /annotations/\n"
+        "Disallow: /page-reprints/\n"
+        "Disallow: /loc-image/\n"
+        "Disallow: /ca-manifest/\n"
+        "Crawl-delay: 5\n"
+    )
+    return Response(body, mimetype="text/plain")
+
+
+# ---- Highlighting search terms in OCR text (cluster and document pages) -------
+
+_HL_OPERATORS = {"AND", "OR", "NOT"}
+
+
+@lru_cache(maxsize=256)
+def _highlight_regex(search_term: str):
+    """Case-insensitive regex for the words and quoted phrases of a search, or None."""
+    _, text_query = extract_filters(search_term or '')
+    patterns = []
+    for phrase in re.findall(r'"([^"]+)"', text_query):
+        words = re.findall(r"[\w']+", phrase)
+        if words:
+            patterns.append(r'\s+'.join(re.escape(w) for w in words))
+    for token in re.findall(r"[\w'*?]+", re.sub(r'"[^"]*"?', ' ', text_query)):
+        if token in _HL_OPERATORS:
+            continue
+        stem = re.split(r'[*?]', token, 1)[0].strip("'")
+        if len(stem) < 2:
+            continue
+        patterns.append(re.escape(stem) + (r'\w*' if stem != token.strip("'") else ''))
+    if not patterns:
         return None
-
-def process_clusters_results(clusters, search_phrase):
-
-    cluster_keys = [str(key) for key in clusters['Cluster'].keys()]    
-
-# can adjust size here
-    query = {
-        "query": {
-            "bool": {
-                "must": [
-                    {"terms": {"cluster": cluster_keys}},
-                    {"match_phrase": {"text": search_phrase}}
-                ]
-            }
-        },
-        "highlight": {
-            "fields": {
-                'text': {
-                    "pre_tags": ["<b>"],
-                    "post_tags": ["</b>"],
-                    "fragment_size": 250
-                }
-            }
-        },
-        "size": 50
-    }
-    results = es.search(body=query)
-    processed_data = []
-
-    for hit in results['hits']['hits']:
-        open = hit['_source']['open']
-        cluster = hit['_source']['cluster']
-        source = hit['_source'].get('source', None)
-        date = hit['_source']['date']
-        text = hit['_source']['text']
-        highlight = hit['highlight']['text'][0]
-        
-        processed_data.append({
-            'open': open,
-            'cluster': cluster,
-            'source': source,
-            'date': date,
-            'text': text,
-            'highlight': highlight
-        })
+    patterns.sort(key=len, reverse=True)
+    return re.compile(r'(?<!\w)(?:' + '|'.join(patterns) + r')(?!\w)', re.IGNORECASE)
 
 
-    return processed_data
+@app.template_filter('highlight')
+def highlight_filter(text, search_term):
+    """Escape OCR text and wrap the search's words in <b>; safe to render as HTML."""
+    text = text or ''
+    regex = _highlight_regex(search_term or '') if search_term else None
+    if regex is None:
+        return escape(text)
+    out, last = [], 0
+    for m in regex.finditer(text):
+        out.append(escape(text[last:m.start()]))
+        out.append(Markup('<b>%s</b>') % m.group(0))
+        last = m.end()
+    out.append(escape(text[last:]))
+    return Markup('').join(out)
+
+
+# ---- Turning the user's query into an Elasticsearch clause ---------------------
+
+_FIELD_PREFIX_RE = re.compile(r'(?<![\\\w.])([A-Za-z_][\w.]*):')
+_WILDCARD_RE = re.compile(r'(?<!\\)[*?]')
+SYNTAX_FALLBACK_NOTE = ("Part of your search couldn't be read as advanced syntax (for example an "
+                        "unclosed quote or bracket), so we searched for the words instead.")
+SHORT_WILDCARD_NOTE = "Wildcards need at least three letters before * or ?, so we searched without them."
+
+
+def _sanitize_query_string(query: str):
+    """
+    Make a user query safe for query_string: no regex (/.../), no queries on fields other
+    than `text`, and no wildcard with fewer than 3 letters before it (those expand to
+    huge numbers of terms on a 330M-document index). Quoted phrases are left alone.
+    Returns (query, notes).
+    """
+    notes = []
+
+    def fix_token(m):
+        token = m.group(0)
+        w = _WILDCARD_RE.search(token)
+        if not w or len(re.sub(r'\W', '', token[:w.start()])) >= 3:
+            return token
+        if '*' in token and SHORT_WILDCARD_NOTE not in notes:
+            notes.append(SHORT_WILDCARD_NOTE)
+        return _WILDCARD_RE.sub('', token)
+
+    parts = re.split(r'("[^"]*")', query)
+    for i in range(0, len(parts), 2):          # even indexes are outside quotes
+        seg = parts[i].replace('/', r'\/')
+        seg = _FIELD_PREFIX_RE.sub(lambda m: m.group(0) if m.group(1) == 'text' else m.group(1) + r'\:', seg)
+        parts[i] = re.sub(r'\S+', fix_token, seg)
+    return ''.join(parts).strip(), notes
+
+
+def _query_string_clause(query: str) -> dict:
+    return {"query_string": {
+        "query": query,
+        "default_field": "text",
+        "default_operator": "AND",
+        "analyze_wildcard": True,
+        "allow_leading_wildcard": False,
+        "lenient": True,
+    }}
+
+
+def _simple_query_clause(query: str) -> dict:
+    """Fallback that never raises a syntax error: quoted phrases, +/-/|, prefix* only."""
+    return {"simple_query_string": {
+        "query": query,
+        "fields": ["text"],
+        "default_operator": "and",
+        "lenient": True,
+    }}
+
+
+# Only the parts of the Phase-1 response the page uses (keeps the 10k-bucket response small).
+_PHASE1_FILTER_PATH = [
+    "hits.total",
+    "aggregations.category-agg.buckets.key",
+    "aggregations.category-agg.buckets.doc_count",
+    "aggregations.year-agg.buckets.key_as_string",
+    "aggregations.year-agg.buckets.doc_count",
+    "aggregations.cluster-count.buckets.key",
+    "aggregations.cluster-count.buckets.doc_count",
+    "aggregations.cluster-count.buckets.total_size.value",
+    "aggregations.cluster-count.buckets.min_date.value_as_string",
+    "aggregations.cluster-count.buckets.max_date.value_as_string",
+]
+
+
+def _agg_buckets(results, name):
+    return (results.get('aggregations') or {}).get(name, {}).get('buckets', [])
+
+
+PAGE_SIZE = 20
+MAX_CLUSTERS = 10000
+
 
 @app.route('/', methods=['GET', 'POST'])
-
 def handle_search():
     if request.method == 'GET' and 'query' not in request.args:
         return render_template('index.html', query='', raw_args={})
-    
+
     data = request.args if request.method == 'GET' else request.form
 
     query   = _normalize_quotes(data.get('query', ''))
-    from_   = data.get('from_', type=int) or 0
+    from_   = max(data.get('from_', type=int) or 0, 0)
     sort_by = data.get('sort_by', 'count')
 
     filters, parsed_query = extract_filters(query)
+    safe_query, notes = _sanitize_query_string(parsed_query)
 
-    search_query = {
-    "bool": {
-        "must": [],
-        "filter": []
-    }
-}
+    if not safe_query and not filters:
+        # An empty or bare-wildcard query would aggregate over every witness in the index.
+        return render_template('index.html', query=query, sort_by=sort_by, from_=0,
+                               error=" ".join(["Type a word or phrase to search for."] + notes))
 
-    if parsed_query:
-        search_query['bool']['must'].append({
-            "query_string": {
-                "query": parsed_query if parsed_query else "*",
-                "default_field": "text",
-                "default_operator": "AND",
-                "analyze_wildcard": True,
-                "lenient": True,
-            }
-        })
-    else:
-        search_query['bool']['must'].append({"match_all": {}})
-
-    
+    filter_clauses = []
     if 'location' in filters:
-        search_query['bool']['filter'].append({
-        "term": {
-            "topdiv.keyword": filters['location']
-        }
-    })
-        
+        filter_clauses.append({"term": {"topdiv.keyword": filters['location']}})
     if 'cluster' in filters:
-        year = filters['cluster']
-        search_query['bool']['filter'].append({
-            "term": {
-            "cluster": filters['cluster']
-        }
-        })
-
+        filter_clauses.append({"term": {"cluster": filters['cluster']}})
     if 'id' in filters:
-        search_query['bool']['filter'].append({
-            "term": {
-                "id.keyword": filters['id']
-            }
-        })
-
+        filter_clauses.append({"term": {"id.keyword": filters['id']}})
     if 'year' in filters:
         year = filters['year']
-        search_query['bool']['filter'].append({
-            "range": {
-                "date": {
-                    "gte": f"{year}-01-01",
-                    "lte": f"{year}-12-31"
-                }
-            }
-        })
-
-    PAGE_SIZE = 20
-    MAX_CLUSTERS = 10000
+        filter_clauses.append({"range": {"date": {"gte": f"{year}-01-01", "lte": f"{year}-12-31"}}})
 
     # ---- Phase 1: cheap aggregations -------------------------------------
     # Facets + the FULL list of matching clusters (key, matching count, total
     # cluster size, date range) with NO per-cluster highlighting. This lets us
     # sort and paginate across every matching cluster, not just the top N.
-    results = es.search(
-        body={
-            "query": search_query,
+    # The request body is identical across pages and sorts, so Elasticsearch's
+    # shard request cache answers repeats (page 2, re-sorts) in well under a second.
+    phase1_aggs = {
+        'category-agg': {'terms': {'field': 'topdiv.keyword'}},
+        'year-agg': {'date_histogram': {'field': 'date', 'calendar_interval': 'year', 'format': 'yyyy'}},
+        'cluster-count': {
+            'terms': {'field': 'cluster', 'order': {'_count': 'desc'}, 'size': MAX_CLUSTERS},
             'aggs': {
-                'category-agg': {
-                    'terms': {
-                        'field': 'topdiv.keyword',
-                    }
-                },
-                'year-agg': {
-                    'date_histogram': {
-                        'field': 'date',
-                        'calendar_interval': 'year',
-                        'format': 'yyyy',
-                    }
-                },
-                'cluster-count': {
-                    'terms': {
-                        'field': 'cluster',
-                        "order": { "_count": "desc" },
-                        'size': MAX_CLUSTERS
-                    },
-                    'aggs': {
-                        'total_size': {'max': {'field': 'size'}},
-                        'min_date': {'min': {'field': 'date'}},
-                        'max_date': {'max': {'field': 'date'}},
-                    }
-                },
-                'total-clusters': {
-                    'cardinality': {
-                        'field': 'cluster.keyword'
-                    }
-                }
+                'total_size': {'max': {'field': 'size'}},
+                'min_date': {'min': {'field': 'date'}},
+                'max_date': {'max': {'field': 'date'}},
             },
-            'size': 0,
-        }
-    )
+        },
+    }
+
+    def run_phase1(clause):
+        return es.search(body={"query": {"bool": {"must": [clause], "filter": filter_clauses}},
+                               "aggs": phase1_aggs, "size": 0},
+                         filter_path=_PHASE1_FILTER_PATH)
+
+    text_clause = _query_string_clause(safe_query) if safe_query else {"match_all": {}}
+    try:
+        results = run_phase1(text_clause)
+    except BadRequestError:
+        # query_string rejected the syntax (unclosed quote, stray bracket, trailing AND...):
+        # search the words with simple_query_string, which never raises, and say so.
+        if not safe_query:
+            raise
+        text_clause = _simple_query_clause(safe_query)
+        try:
+            results = run_phase1(text_clause)
+        except BadRequestError:
+            return render_template('index.html', query=query, sort_by=sort_by, from_=0,
+                                   error="That search couldn't be run. Check for an unclosed quote or "
+                                         "bracket, or a trailing AND/OR, and try again."), 400
+        notes.insert(0, SYNTAX_FALLBACK_NOTE)
 
     aggs = {
-    'Location': {
-        bucket['key']: bucket['doc_count']
-        for bucket in sorted(results['aggregations']['category-agg']['buckets'], key=lambda x: x['key'])
-    },
-    'Year': {
-        bucket['key_as_string']: bucket['doc_count']
-        for bucket in results['aggregations']['year-agg']['buckets']
-        if bucket['doc_count'] > 0
-    }
+        'Location': {
+            b['key']: b['doc_count']
+            for b in sorted(_agg_buckets(results, 'category-agg'), key=lambda b: b['key'])
+        },
+        'Year': {
+            b['key_as_string']: b['doc_count']
+            for b in _agg_buckets(results, 'year-agg') if b['doc_count'] > 0
+        },
     }
 
-    # Per-cluster metadata for every matching cluster (used to sort/paginate).
-    cluster_meta = {}
-    for bucket in results['aggregations']['cluster-count']['buckets']:
-        cid = bucket['key']
-        min_raw = bucket['min_date'].get('value_as_string')
-        max_raw = bucket['max_date'].get('value_as_string')
-        cluster_meta[cid] = {
-            'doc_count': bucket['doc_count'],                          # matching reprints
-            'total_size': int(bucket['total_size'].get('value') or 0),  # total reprints in cluster
-            'min_date': min_raw[:10] if min_raw else None,
-            'max_date': max_raw[:10] if max_raw else None,
-        }
-
-    cluster_aggregation = {'Cluster': {
-        cid: {'doc_count': m['doc_count']} for cid, m in cluster_meta.items()
-    }}
-    sorted_cluster = sorted(cluster_aggregation['Cluster'].items(), key=lambda x: x[1]['doc_count'], reverse=True)
+    # One compact row per matching cluster:
+    # (cluster id, matching reprints, total reprints in cluster, min date, max date)
+    clusters = []
+    for b in _agg_buckets(results, 'cluster-count'):
+        min_raw = (b.get('min_date') or {}).get('value_as_string')
+        max_raw = (b.get('max_date') or {}).get('value_as_string')
+        clusters.append((b['key'], b['doc_count'], int((b.get('total_size') or {}).get('value') or 0),
+                         min_raw[:10] if min_raw else None, max_raw[:10] if max_raw else None))
 
     # ---- Order the full cluster list, then paginate ----------------------
     def _year(value):
         return int(value[:4]) if value else float('inf')
 
-    items = list(cluster_meta.items())
-    if sort_by == "min_year":
-        items.sort(key=lambda kv: _year(kv[1]['min_date']))
-    elif sort_by == "max_year":
-        items.sort(key=lambda kv: _year(kv[1]['max_date']))
-    elif sort_by == "asc_count":
-        items.sort(key=lambda kv: kv[1]['doc_count'])
-    elif sort_by == "desc_cluster":
-        items.sort(key=lambda kv: kv[1]['total_size'], reverse=True)
-    elif sort_by == "asc_cluster":
-        items.sort(key=lambda kv: kv[1]['total_size'])
-    else:  # "count" / "desc_count" / default
-        items.sort(key=lambda kv: kv[1]['doc_count'], reverse=True)
+    sort_keys = {
+        "min_year":     (lambda c: _year(c[3]), False),
+        "max_year":     (lambda c: _year(c[4]), False),
+        "asc_count":    (lambda c: c[1], False),
+        "desc_cluster": (lambda c: c[2], True),
+        "asc_cluster":  (lambda c: c[2], False),
+    }
+    sort_key, reverse = sort_keys.get(sort_by, (lambda c: c[1], True))  # "count" / "desc_count"
+    clusters.sort(key=sort_key, reverse=reverse)
 
-    page_items = items[from_:from_ + PAGE_SIZE]
-    page_keys = [cid for cid, _ in page_items]
+    page_items = clusters[from_:from_ + PAGE_SIZE]
+    page_keys = [c[0] for c in page_items]
 
     # ---- Phase 2: highlighted representative hit for THIS page only -------
     # Constant cost regardless of how deep the user paginates.
     rep_by_cluster = {}
     if page_keys:
-        rep_query = {
-            "bool": {
-                "must": search_query['bool']['must'] or [{"match_all": {}}],
-                "filter": search_query['bool']['filter'] + [{"terms": {"cluster": page_keys}}],
-            }
-        }
         rep_resp = es.search(body={
-            "query": rep_query,
+            "query": {"bool": {
+                "must": [text_clause],
+                "filter": filter_clauses + [{"terms": {"cluster": page_keys}}],
+            }},
             "size": 0,
             "aggs": {
                 "by_cluster": {
@@ -260,8 +335,13 @@ def handle_search():
                         "rep_doc": {
                             "top_hits": {
                                 "size": 1,
+                                # Prefer an open witness, so the page only says "proprietary"
+                                # when no open witness matches.
+                                "sort": [{"open.keyword": {"order": "desc"}}, {"_score": {"order": "desc"}}],
                                 "_source": ["cluster", "source", "date", "open", "size", "city", "dateRange"],
                                 "highlight": {
+                                    # Escape the OCR text; only our <b> tags are markup.
+                                    "encoder": "html",
                                     "fields": {
                                         "text": {
                                             "pre_tags": ["<b>"], "post_tags": ["</b>"],
@@ -306,110 +386,41 @@ def handle_search():
 
     # ---- Build the ordered results dict for this page --------------------
     clusters_results = {}
-    for cid, meta in page_items:
+    for cid, matching, total_size, min_date, max_date in page_items:
         hit = rep_by_cluster.get(cid, {})
         src = hit.get('_source', {})
-        dates = cluster_date_info.get(cid, {"min_date": meta['min_date'], "max_date": meta['max_date']})
+        dates = cluster_date_info.get(cid, {"min_date": min_date, "max_date": max_date})
         clusters_results[cid] = [{
             'source': src.get('source'),
             'highlight': hit.get('highlight', {}),
             'date': src.get('date'),
-            'count': meta['doc_count'],
+            'count': matching,
             'open': src.get('open'),
-            'doc_count': src.get('size', meta['total_size']),
+            'doc_count': src.get('size', total_size),
             'city': src.get('city'),
             'min_date': dates['min_date'],
             'max_date': dates['max_date'],
         }]
 
-    clusters = {'Cluster': cluster_aggregation['Cluster']}
-
-    total_doc_count = sum(m['doc_count'] for m in cluster_meta.values())
-
     return render_template('index.html',
-                        results=results['hits']['hits'],
-                        query=query,
-                        from_=from_,
-                        total=results['hits']['total']['value'],
-                        aggs=aggs,
-                        clusters=clusters,
-                        clusters_results=clusters_results,
-                        cluster_aggregation=cluster_aggregation,
-                        sorted_cluster=sorted_cluster,
-                        total_doc_count=total_doc_count)
+                           query=query,
+                           sort_by=sort_by,
+                           from_=from_,
+                           total=((results.get('hits') or {}).get('total') or {}).get('value', 0),
+                           aggs=aggs,
+                           clusters_results=clusters_results,
+                           cluster_total=len(clusters),
+                           notice=" ".join(notes) or None)
 
-
-@app.get("/loc-proxy")
-def loc_proxy():
-    url = request.args.get("url")
-    if not url or not url.startswith("https://www.loc.gov/"):
-        abort(400, "Missing or invalid url")
-    try:
-        r = requests.get(
-            url,
-            timeout=30,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"},
-        )
-        r.raise_for_status()
-    except requests.exceptions.RequestException as e:
-        status = getattr(e.response, "status_code", 502) if hasattr(e, "response") else 502
-        resp = make_response(jsonify({"error": f"LOC request failed: {e}"}), status)
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        return resp
-    resp = make_response(r.content)
-    resp.headers["Content-Type"] = r.headers.get("Content-Type", "application/json")
-    resp.headers["Access-Control-Allow-Origin"] = "*"
-    return resp
 
 @app.get('/document/<id>')
 def get_document(id):
-
-    document = es.retrieve_document(id)
+    src = _get_document_or_404(id).get('_source', {})
     search_term = request.args.get('search_term', '')
-    src = document['_source']
-
-    corpus = src['corpus']
-
-
-    if '_source' in document and 'page_image' in src:
-        images = src['page_image']
-    else:
-        images = None
-
-    if '_source' in document and 'url' in src:
-        url = src['url']
-    else:
-        url = None
-    
-    
-    if '_source' in document and 'coverage' in src:
-        coverage = src['coverage']
-    else:
-        coverage = None
-
-    if '_source' in document and 'p1seq' in src:
-        canvas_index=src['p1seq']
-    else:
-        canvas_index = None
-
-    if '_source' in document and 'series' in src:
-        series=src['series']
-    else:
-        group = None
-
-    if '_source' in document and 'ed' in src:
-        ed=src['ed']
-    else:
-        ed = None
-    
-    if '_source' in document and 'pp' in src:
-        pp=src['pp']
-    else:
-        pp = None
-
+    corpus = src.get('corpus') or ''
+    is_open = src.get('open') == 'true'
 
     loc_manifest_url = None
-
     if corpus.startswith(('ca', 'acdc')):
         try:
             # LOC's own manifest.json is Cloudflare-blocked; serve our own,
@@ -422,49 +433,67 @@ def get_document(id):
             )
         except Exception:
             loc_manifest_url = None
-            
+
+    return render_template('document.html',
+                           title=src.get('source'),
+                           # Proprietary witnesses: never send their text, source URL
+                           # (e.g. ProQuest) or page image to the browser.
+                           paragraphs=(src.get('text') or '').split('\n') if is_open else [],
+                           images=src.get('page_image') if is_open else None,
+                           url=src.get('url') if is_open else None,
+                           place=src.get('placeOfPublication'),
+                           coverage=src.get('coverage'),
+                           date=src.get('date'),
+                           open=src.get('open'),
+                           search_term=search_term,
+                           corpus=corpus,
+                           manifest_id=src.get('id'),
+                           canvas_index=src.get('p1seq'),
+                           series=src.get('series'),
+                           ed=src.get('ed'),
+                           pp=src.get('pp'),
+                           doc_id=id,
+                           loc_manifest_url=loc_manifest_url)
 
 
-    # to convert chron am image urls
-    if corpus == 'ca':
-        ca_images = images
-    else:
-        ca_images = ''
+CLUSTER_PAGE_SIZE = 500
+CSV_HEADER = ['Title', 'Paragraphs', 'Place', 'Date', 'Open', 'URL', 'Coverage', 'Images',
+              'Witness_id', 'Cluster_id']
 
-    regex = re.compile(r"https://chroniclingamerica\.loc\.gov/iiif/2/(service%2F[\w%2F]+)\.jp2(/pct:[\d.,]+/full/0/default\.jpg)")
 
-    match = regex.match(ca_images)
-    if match:
-        identifier = match.group(1)
-        region_and_more = match.group(2)
-        identifier_parts = identifier.split('%2F')
-        new_identifier = ':'.join(identifier_parts) + region_and_more
-
-        base_url = "https://tile.loc.gov/image-services/iiif/"
-        ca_images = f"{base_url}{new_identifier}"
-
-        # print(ca_images)
-    else:
-        # print("The URL format is not recognized.")
-        ca_images = None
-
-    
-
-    title = document['_source']['source']
-    paragraphs = document['_source']['text'].split('\n')
-    # place = document['_source']['placeOfPublication']
-    date = document['_source']['date']
-    open=document['_source']['open']
-    manifest_id=document['_source']['id']
-
-    return render_template('document.html', title=title, paragraphs=paragraphs, images=images, url=url, coverage=coverage, date=date, open=open, search_term=search_term, corpus=corpus,manifest_id=manifest_id,canvas_index=canvas_index, ca_image=ca_images,series=series,ed=ed,pp=pp,doc_id=id,      loc_manifest_url=loc_manifest_url)
-
+def _cluster_csv(cluster_id):
+    """
+    Stream a whole cluster as CSV, CLUSTER_PAGE_SIZE witnesses at a time, so the
+    largest clusters never sit in memory at once. Proprietary rows keep their metadata
+    but never their text, source URL or page image.
+    """
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(CSV_HEADER)
+    yield buf.getvalue()
+    for docs in es.iter_cluster(cluster_id, CLUSTER_PAGE_SIZE):
+        buf.seek(0)
+        buf.truncate(0)
+        for d in docs:
+            o = d.get('open', '')
+            is_open = (o or '').lower() == 'true'
+            writer.writerow([
+                d.get('source', ''),
+                (d.get('text') or '') if is_open else '',
+                d.get('placeOfPublication', ''),
+                d.get('date', ''),
+                o,
+                d.get('url', '') if is_open else '',
+                d.get('coverage', ''),
+                d.get('page_image', '') if is_open else '',
+                d.get('_es_id', ''),
+                d.get('cluster', ''),
+            ])
+        yield buf.getvalue()
 
 
 @app.get('/cluster/<path:cluster_id>')
 def get_cluster(cluster_id):
-
-
     search_term = _normalize_quotes(request.args.get('search_term', ''))
 
     if not cluster_id.isdigit():
@@ -481,88 +510,58 @@ def get_cluster(cluster_id):
             abort(404)
         cluster_id = str(resolved)
 
-    cluster = es.retrieve_cluster(cluster_id, search_term)
+    if request.args.get('download_csv'):
+        _, total = es.retrieve_cluster(cluster_id, 0, 0)
+        if not total:
+            abort(404)
+        return Response(
+            stream_with_context(_cluster_csv(cluster_id)),
+            content_type='text/csv',
+            headers={'Content-Disposition': f'attachment; filename=cluster_{cluster_id}_data.csv'},
+        )
 
-    if search_term.startswith('"') and search_term.endswith('"'):
-        search_term = search_term[1:-1]
+    # Big clusters are paginated. A ?focus=<witness id> link (from the viewer's
+    # annotations) opens the page that holds that witness and scrolls to it.
+    focus = request.args.get('focus') or None
+    page = request.args.get('page', type=int)
+    if page is None and focus:
+        position = es.cluster_position(cluster_id, focus)
+        page = position // CLUSTER_PAGE_SIZE + 1 if position is not None else 1
+    page = max(page or 1, 1)
+    first = (page - 1) * CLUSTER_PAGE_SIZE
+    if first >= MAX_RESULT_WINDOW:
+        abort(404)
 
-    if cluster:
+    cluster, total = es.retrieve_cluster(cluster_id, first, CLUSTER_PAGE_SIZE)
+    if not cluster:
+        abort(404)
+    page_count = min(-(-total // CLUSTER_PAGE_SIZE), MAX_RESULT_WINDOW // CLUSTER_PAGE_SIZE)
 
-        images = [document.get('page_image', '') for document in cluster]
-        coverage = [document.get('coverage', '') for document in cluster]
-        url = [document.get('url', '') for document in cluster]
-        titles = [document.get('source', '') for document in cluster]
-        # paragraphs = document['_source']['text'].split('\n')
-        paragraphs = [document.get('text', '').split('\n') for document in cluster]
-        csv_paragraphs = [document.get('text', '') for document in cluster]
-        place = [document.get('placeOfPublication', '') for document in cluster]
-        ia_place = [document.get('placeOfPublication', '') for document in cluster]
+    def is_open(d):
+        return (d.get('open') or '').lower() == 'true'
 
-        date = [document.get('date', '') for document in cluster]
-        open= [document.get('open', '') for document in cluster]
-        corpus = [document.get('corpus', '') for document in cluster]
-        uid = [document.get('_es_id', '') for document in cluster]
-        cluster = [document.get('cluster', '') for document in cluster]
-
-        ca_images = []
-            # to convert chron am image urls
-        for item in corpus:
-            if item == 'ca':
-                ca_image = images
-
-                regex = re.compile(r"https://chroniclingamerica\.loc\.gov/iiif/2/(service%2F[\w%2F]+)\.jp2(/pct:[\d.,]+/full/0/default\.jpg)")
-                for i in ca_image:
-                    match = regex.match(i)
-                    if match:
-                        identifier = match.group(1)
-                        region_and_more = match.group(2)
-                        identifier_parts = identifier.split('%2F')
-                        new_identifier = ':'.join(identifier_parts) + region_and_more
-
-                        base_url = "https://tile.loc.gov/image-services/iiif/"
-                        ca_image = f"{base_url}{new_identifier}"
-                        ca_images.append(ca_image)
-
-                        # print(new_url)
-                    else:
-                        # print("The URL format is not recognized.")
-                        pass
+    return render_template(
+        'cluster.html',
+        titles=[d.get('source', '') for d in cluster],
+        paragraphs=[(d.get('text') or '').split('\n') if is_open(d) else [] for d in cluster],
+        place=[d.get('placeOfPublication', '') for d in cluster],
+        date=[d.get('date', '') for d in cluster],
+        open=[d.get('open', '') for d in cluster],
+        url=[d.get('url', '') if is_open(d) else '' for d in cluster],
+        coverage=[d.get('coverage', '') for d in cluster],
+        images=[d.get('page_image', '') if is_open(d) else '' for d in cluster],
+        uid=[d.get('_es_id', '') for d in cluster],
+        corpus=[d.get('corpus', '') for d in cluster],
+        search_term=search_term,
+        cluster_id=cluster_id,
+        total=total,
+        page=page,
+        page_count=page_count,
+        first=first,
+        focus=focus,
+    )
 
 
-
-        filtered_data = [(title, csv_paragraphs, p, d, o, u, c, i, n, m)
-                 if o.lower() == 'true' else (title, '', p, d, o, u, c, i, n, m)
-                 for title, csv_paragraphs, p, d, o, u, c, i, n, m in zip(titles, csv_paragraphs, place, date, open, url, coverage, images, uid, cluster)]
-
-        if request.args.get('download_csv'):
-            csv_filename = f'cluster_{cluster_id}_data.csv'
-            csv_data = filtered_data 
-
-            response = Response(
-                csv_generator(csv_data),
-                content_type='text/csv',
-                headers={'Content-Disposition': f'attachment; filename={csv_filename}'}
-            )
-
-            return response
-
-        return render_template('cluster.html', titles=titles, paragraphs=paragraphs, place=place, date=date, open=open, url=url, coverage=coverage, images=images, search_term=search_term, cluster_id=cluster_id, uid=uid, ca_images=ca_images, corpus=corpus, ia_place=ia_place)
-
-    return render_template('cluster.html', titles=[])
-
-def csv_generator(data):
-    csv_buffer = io.StringIO()
-    csv_writer = csv.writer(csv_buffer)
-
-    csv_writer.writerow(['Title', 'Paragraphs', 'Place', 'Date', 'Open', 'URL', 'Coverage', 'Images', 'Witness_id', 'Cluster_id'])
-
-    for row in data:
-        csv_writer.writerow(row)
-
-    csv_buffer.seek(0)
-    yield csv_buffer.read()
-
-    
 _SMART_QUOTE_MAP = str.maketrans({
     "“": '"', "”": '"', "„": '"', "‟": '"',
     "‘": "'", "’": "'", "‚": "'", "‛": "'",
@@ -590,7 +589,7 @@ def extract_filters(query):
     if cluster_match:
         filters['cluster'] = int(cluster_match.group(1))
 
-    id_match = re.search(r'id:"([^"]+)"|id:(\S+)', query)
+    id_match = re.search(r'\bid:"([^"]+)"|\bid:(\S+)', query)
     if id_match:
         filters['id'] = id_match.group(1) or id_match.group(2)
 
@@ -602,7 +601,7 @@ def extract_filters(query):
     if 'cluster' in filters:
         parsed_query = re.sub(r"cluster:'\d+'", ' ', parsed_query)
     if 'id' in filters:
-        parsed_query = re.sub(r'id:"[^"]+"|id:\S+', '', parsed_query)
+        parsed_query = re.sub(r'\bid:"[^"]+"|\bid:\S+', '', parsed_query)
 
     parsed_query = parsed_query.strip()
     parsed_query = re.sub(r'\s+(AND|OR)\s+$', '', parsed_query)
@@ -658,20 +657,6 @@ def _ia_canvas_id_from_manifest(manifest_id: str, seq: int):
     return canvas["id"], canvas.get("width"), canvas.get("height")
     
 
-def loc_manifest_url_from_fields(series: str, date_str: str, ed: str) -> str:
-    """
-    Convert ES fields to a LOC Presentation API 3 manifest URL.
-    Example:
-      series="/lccn/sn83030212", date="1842-01-06", ed="1"
-      -> https://www.loc.gov/item/sn83030212/1842-01-06/ed-1/manifest.json
-    """
-    if not (series and date_str and ed):
-        raise ValueError("Missing one of series/date/ed for LOC manifest")
-
-    lccn = _lccn_from_series(series)
-    return f"https://www.loc.gov/item/{lccn}/{date_str}/ed-{ed}/manifest.json"
-
-
 def _lccn_from_series(series: str) -> str:
     """Extract "sn83030212" from a series value like "/lccn/sn83030212"."""
     if not series:
@@ -691,14 +676,93 @@ _LOC_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 _LOC_TILE_PREFIX = "https://tile.loc.gov/image-services/iiif/"
 _LOC_IMAGE_CACHE = pathlib.Path(os.getenv("LOC_IMAGE_CACHE", "/tmp/loc-image-cache"))
 _LOC_IMAGE_CACHE.mkdir(parents=True, exist_ok=True)
+_LOC_IMAGE_CACHE_MAX_BYTES = int(os.getenv("LOC_IMAGE_CACHE_MAX_MB", "1024")) * 1024 * 1024
+_CACHE_PRUNE_INTERVAL = 600  # seconds between size checks
+_cache_prune_lock = threading.Lock()
+_cache_pruned_at = 0.0
+
+# Set CANONICAL_BASE_URL (e.g. https://clusters.viraltexts.org) to stop absolute URLs
+# from following whatever Host header a request carries.
+_CANONICAL_BASE_URL = os.getenv("CANONICAL_BASE_URL", "").strip().rstrip("/")
+# Cached manifests store this placeholder instead of a host; the real base is filled in
+# per response, so one request with a spoofed Host can't poison the cache for everyone.
+_BASE_PLACEHOLDER = "__VT_BASE__"
 
 
 def _external_base() -> str:
     """Public origin for this app (force https; the site is served over TLS)."""
+    if _CANONICAL_BASE_URL:
+        return _CANONICAL_BASE_URL
     base = request.host_url.rstrip("/")
     if base.startswith("http://"):
         base = "https://" + base[len("http://"):]
     return base
+
+
+def _atomic_write(path: pathlib.Path, data: bytes) -> None:
+    """Write via a temp file + rename so concurrent readers never see a partial file."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_cache(path: pathlib.Path):
+    """Return a cached file's bytes, or None if it's missing (or pruned mid-read)."""
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _cache_put(path: pathlib.Path, data: bytes) -> None:
+    try:
+        _atomic_write(path, data)
+    except Exception:
+        return
+    _maybe_prune_cache()
+
+
+def _maybe_prune_cache() -> None:
+    """At most every 10 minutes, delete the oldest cached files beyond the size budget."""
+    global _cache_pruned_at
+    now = time.time()
+    if now - _cache_pruned_at < _CACHE_PRUNE_INTERVAL or not _cache_prune_lock.acquire(blocking=False):
+        return
+    try:
+        _cache_pruned_at = now
+        entries, total = [], 0
+        with os.scandir(_LOC_IMAGE_CACHE) as it:
+            for entry in it:
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if entry.is_file():
+                    entries.append((st.st_mtime, st.st_size, entry.path))
+                    total += st.st_size
+        if total <= _LOC_IMAGE_CACHE_MAX_BYTES:
+            return
+        entries.sort()
+        for _, size, path in entries:
+            try:
+                os.unlink(path)
+            except OSError:
+                continue
+            total -= size
+            if total <= _LOC_IMAGE_CACHE_MAX_BYTES * 0.9:
+                break
+    except Exception:
+        app.logger.exception("Image cache prune failed")
+    finally:
+        _cache_prune_lock.release()
 
 
 def build_loc_iiif_manifest(lccn: str, date_str: str, ed: str,
@@ -784,35 +848,29 @@ def ca_manifest(lccn, date, ed):
     Serve a self-hosted IIIF manifest for a Chronicling America issue.
 
     The built manifest is disk-cached: LOC's ?fo=json can take tens of seconds
-    when throttled, so we build it once per issue and reuse it thereafter.
+    when throttled, so we build it once per issue and reuse it thereafter. The cached
+    copy holds a placeholder instead of our hostname (see _BASE_PLACEHOLDER).
     """
     cache_file = _LOC_IMAGE_CACHE / (
-        hashlib.sha256(f"manifest:{lccn}:{date}:{ed}".encode("utf-8")).hexdigest()
+        hashlib.sha256(f"manifest-v2:{lccn}:{date}:{ed}".encode("utf-8")).hexdigest()
         + ".manifest.json"
     )
 
-    manifest = None
-    if cache_file.exists():
-        try:
-            manifest = json.loads(cache_file.read_text())
-        except Exception:
-            manifest = None
+    cached = _read_cache(cache_file)
+    manifest_text = cached.decode("utf-8") if cached else None
 
-    if manifest is None:
+    if manifest_text is None:
         try:
-            self_url = url_for("ca_manifest", lccn=lccn, date=date, ed=ed, _external=True)
-            proxy_base = f"{_external_base()}/loc-image"
-            manifest = build_loc_iiif_manifest(lccn, date, ed, self_url, proxy_base)
-            try:
-                cache_file.write_text(json.dumps(manifest))
-            except Exception:
-                pass
+            self_url = _BASE_PLACEHOLDER + url_for("ca_manifest", lccn=lccn, date=date, ed=ed)
+            proxy_base = f"{_BASE_PLACEHOLDER}/loc-image"
+            manifest_text = json.dumps(build_loc_iiif_manifest(lccn, date, ed, self_url, proxy_base))
+            _cache_put(cache_file, manifest_text.encode("utf-8"))
         except Exception as e:
             resp = make_response(jsonify({"error": f"manifest build failed: {e}"}), 502)
             resp.headers["Access-Control-Allow-Origin"] = "*"
             return resp
 
-    resp = make_response(jsonify(manifest))
+    resp = make_response(manifest_text.replace(_BASE_PLACEHOLDER, _external_base()))
     resp.headers["Content-Type"] = "application/json"
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Cache-Control"] = "public, max-age=86400"
@@ -840,9 +898,10 @@ def loc_image(rest):
             hashlib.sha256(rest.encode("utf-8")).hexdigest() + ".info.json"
         )
         info = None
-        if info_cache.exists():
+        cached = _read_cache(info_cache)
+        if cached:
             try:
-                info = json.loads(info_cache.read_text())
+                info = json.loads(cached)
             except Exception:
                 info = None
         if info is None:
@@ -850,10 +909,7 @@ def loc_image(rest):
                 r = requests.get(upstream, timeout=25, headers=headers)
                 r.raise_for_status()
                 info = r.json()
-                try:
-                    info_cache.write_text(json.dumps(info))
-                except Exception:
-                    pass
+                _cache_put(info_cache, json.dumps(info).encode("utf-8"))
             except Exception as e:
                 resp = make_response(jsonify({"error": f"info fetch failed: {e}"}), 502)
                 resp.headers["Access-Control-Allow-Origin"] = "*"
@@ -872,9 +928,9 @@ def loc_image(rest):
     cache_key = hashlib.sha256(rest.encode("utf-8")).hexdigest()
     data_file = _LOC_IMAGE_CACHE / cache_key
     type_file = _LOC_IMAGE_CACHE / f"{cache_key}.type"
-    if data_file.exists():
-        data = data_file.read_bytes()
-        ctype = type_file.read_text() if type_file.exists() else "image/jpeg"
+    data = _read_cache(data_file)
+    if data is not None:
+        ctype = (_read_cache(type_file) or b"image/jpeg").decode("utf-8", "replace")
     else:
         try:
             r = requests.get(upstream, timeout=30, headers=headers)
@@ -883,54 +939,14 @@ def loc_image(rest):
             abort(502)
         data = r.content
         ctype = r.headers.get("Content-Type", "image/jpeg")
-        try:
-            data_file.write_bytes(data)
-            type_file.write_text(ctype)
-        except Exception:
-            pass
+        _cache_put(type_file, ctype.encode("utf-8"))   # type first: a tile never lacks its type
+        _cache_put(data_file, data)
 
     resp = make_response(data)
     resp.headers["Content-Type"] = ctype
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Cache-Control"] = "public, max-age=604800, immutable"
     return resp
-
-
-def _loc_canvas_id_with_dims(series: str, date_str: str, ed: str, seq: int):
-    """
-    Retrieve a canvas ID and dimensions from a LOC IIIF manifest.
-    Supports both IIIF Presentation v2 (sequences/canvases)
-    and v3 (items).
-    """
-    url = loc_manifest_url_from_fields(series, date_str, ed)
-    r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"})
-    r.raise_for_status()
-    data = r.json()
-
-    items = data.get("items")
-    if items and isinstance(items, list):
-        canvases = items
-
-    elif "sequences" in data and data["sequences"]:
-        canvases = data["sequences"][0].get("canvases", [])
-    else:
-        raise ValueError(f"No canvases found in manifest {url}")
-
-    if not canvases:
-        raise ValueError(f"Manifest contains 0 canvases: {url}")
-
-
-    if seq < 0:
-        seq = 0
-    if seq >= len(canvases):
-        seq = len(canvases) - 1
-
-    canvas = canvases[seq]
-    canvas_id = canvas.get("@id") or canvas.get("id")
-    width = canvas.get("width") or canvas.get("height") or 8000
-    height = canvas.get("height") or canvas.get("width") or 12000
-
-    return canvas_id, width, height
 
 
 
@@ -944,25 +960,22 @@ def make_annotation(canvas_id, uniq, coords_px, label="Annotation", cluster=None
         "value": f"From {label} |"
     }]
 
-    if cluster is not None:
-
-        if isinstance(cluster, dict):
-            cluster_id = cluster.get("id")
-            cluster_count = cluster.get("count", "?")
-        else:
-            cluster_id = cluster
-            cluster_count = None
-        
+    if isinstance(cluster, dict):
+        cluster_id = cluster.get("id")
+        cluster_count = cluster.get("count", "?")
+    else:
+        cluster_id = cluster
+        cluster_count = None
 
     if cluster_id is not None:
         label_text = f"Cluster {cluster_id}"
-    if cluster_count:
-        label_text += f" | {cluster_count} items in cluster"
-    body.append({
-        "type": "TextualBody",
-        "format": "text/html",
-        "value": f"<a href='{href}' target='_blank' rel='noopener'>{label_text}</a>"
-    })
+        if cluster_count:
+            label_text += f" | {cluster_count} items in cluster"
+        body.append({
+            "type": "TextualBody",
+            "format": "text/html",
+            "value": f"<a href='{href}' target='_blank' rel='noopener'>{label_text}</a>"
+        })
 
     return {
         "type": "Annotation",
@@ -975,12 +988,12 @@ def make_annotation(canvas_id, uniq, coords_px, label="Annotation", cluster=None
 
 @app.get("/annotations/<doc_id>.json")
 def annotations_for_doc(doc_id):
-    document = es.retrieve_document(doc_id)
-    if not document or '_source' not in document:
+    document = _get_document_or_404(doc_id)
+    if '_source' not in document:
         abort(404)
 
     src         = document['_source']
-    corpus      = src.get('corpus')
+    corpus      = src.get('corpus') or ''
     manifest_id = src.get('id')
     doc_own_seq = int(src.get('p1seq') or 0)
     seq         = doc_own_seq
@@ -989,6 +1002,8 @@ def annotations_for_doc(doc_id):
     cluster_url = f"https://clusters.viraltexts.org/cluster/{cluster_cur}"
 
     requested_canvas_id = request.args.get("canvasId")
+    canvas_w_arg = request.args.get("canvas_w", type=int)
+    canvas_h_arg = request.args.get("canvas_h", type=int) or 0
 
     seq_param = request.args.get("seq")
     if seq_param is not None:
@@ -1008,20 +1023,18 @@ def annotations_for_doc(doc_id):
     if corpus.startswith(('ca', 'acdc')):
         # Use frontend-provided canvas dims — browser fetches LOC manifests reliably,
         # server-side fetch often 403s or times out.
-        if requested_canvas_id and request.args.get("canvas_w"):
+        if requested_canvas_id and canvas_w_arg:
             current_canvas_id = requested_canvas_id
-            canvas_w = int(request.args.get("canvas_w", 0))
-            canvas_h = int(request.args.get("canvas_h", 0))
+            canvas_w, canvas_h = canvas_w_arg, canvas_h_arg
         else:
             return empty_resp()
-    elif corpus == 'ia':
+    elif corpus.startswith('ia'):
         try:
             current_canvas_id, canvas_w, canvas_h = _ia_canvas_id_from_manifest(manifest_id, seq)
         except Exception as e:
-            if requested_canvas_id and request.args.get("canvas_w"):
+            if requested_canvas_id and canvas_w_arg:
                 current_canvas_id = requested_canvas_id
-                canvas_w = int(request.args.get("canvas_w", 0))
-                canvas_h = int(request.args.get("canvas_h", 0))
+                canvas_w, canvas_h = canvas_w_arg, canvas_h_arg
             else:
                 return empty_resp()
     else:
@@ -1035,15 +1048,15 @@ def annotations_for_doc(doc_id):
 
     if corpus.startswith(('ca', 'acdc')):
         page_boxes = es.get_boxes_for_newspaper_page(
-            src.get('series'), src.get('date'), src.get('ed'), seq
+            src.get('series'), src.get('date'), src.get('ed'), seq, include_text=False
         )
         if not page_boxes:
-            # Fallback to p1iiif wildcard
+            # Fallback: same tile.loc.gov service prefix (p1iiif)
             p1iiif = src.get('p1iiif') or src.get('url') or ''
             manifest_prefix = p1iiif.rsplit(':', 1)[0]
-            page_boxes = es.get_boxes_for_manifest_page(manifest_prefix, seq=seq)
+            page_boxes = es.get_boxes_for_manifest_page(manifest_prefix, seq=seq, include_text=False)
     else:
-        page_boxes = es.get_boxes_for_manifest_page(manifest_id, seq=seq)
+        page_boxes = es.get_boxes_for_manifest_page(manifest_id, seq=seq, include_text=False)
 
     # Filter out documents whose page_image references a different physical page.
     # Only apply when viewing the document's own page (we have a reference image ID).
@@ -1072,12 +1085,17 @@ def annotations_for_doc(doc_id):
                 href=cluster_url
             ))
 
+    # One request for every box's cluster size (was one request per box).
+    cluster_counts = es.get_cluster_counts(box.get("cluster") for box in page_boxes)
+
     for i, box in enumerate(page_boxes, start=1):
         if box.get("x") is None or box.get("y") is None or box.get("w") is None or box.get("h") is None:
             continue
 
-        cluster_id = box["cluster"]
-        cluster_count = es.get_cluster_count(cluster_id)
+        cluster_id = box.get("cluster")
+        if cluster_id is None:
+            continue
+        cluster_count = cluster_counts.get(cluster_id, 0)
         cluster_url = url_for('get_cluster', cluster_id=cluster_id, _external=True)
         if box.get("es_id"):
             cluster_url = f"{cluster_url}?focus={box['es_id']}"
@@ -1128,12 +1146,12 @@ def annotations_for_doc(doc_id):
 
 @app.get("/page-reprints/<doc_id>.json")
 def page_reprints(doc_id):
-    document = es.retrieve_document(doc_id)
-    if not document or '_source' not in document:
+    document = _get_document_or_404(doc_id)
+    if '_source' not in document:
         abort(404)
 
     src = document['_source']
-    corpus = src.get('corpus')
+    corpus = src.get('corpus') or ''
     manifest_id = src.get('id')
     doc_own_seq = int(src.get('p1seq') or 0)
     seq = doc_own_seq
@@ -1146,25 +1164,19 @@ def page_reprints(doc_id):
             pass
 
     page_boxes = []
-    query_type = "none"
-    unfiltered_count = 0
     if corpus.startswith(('ca', 'acdc')):
         page_boxes = es.get_boxes_for_newspaper_page(
             src.get('series'), src.get('date'), src.get('ed'), seq
         )
-        query_type = "structured"
         if not page_boxes:
             p1iiif = src.get('p1iiif') or src.get('url') or ''
             manifest_prefix = p1iiif.rsplit(':', 1)[0]
             page_boxes = es.get_boxes_for_manifest_page(manifest_prefix, seq=seq)
-            query_type = "wildcard_fallback"
     else:
         page_boxes = es.get_boxes_for_manifest_page(manifest_id, seq=seq)
-        query_type = "manifest_wildcard"
 
     # Filter out documents whose page_image references a different physical page.
     # Only apply when viewing the document's own page (we have a reference image ID).
-    unfiltered_count = len(page_boxes)
     doc_page_image = src.get('page_image')
     if corpus.startswith(('ca', 'acdc')) and doc_page_image and seq == doc_own_seq:
         doc_image_id = _extract_iiif_image_id(doc_page_image)
@@ -1175,16 +1187,20 @@ def page_reprints(doc_id):
                 or _extract_iiif_image_id(box.get("page_image")) == doc_image_id
             ]
 
+    # One request for every cluster's size (was one request per cluster).
+    cluster_counts = es.get_cluster_counts(box.get("cluster") for box in page_boxes)
+
     reprints = []
     seen_clusters = set()
     for box in page_boxes:
         cluster_id = box.get("cluster")
-        if cluster_id in seen_clusters:
+        if cluster_id is None or cluster_id in seen_clusters:
             continue
         seen_clusters.add(cluster_id)
 
-        cluster_count = es.get_cluster_count(cluster_id)
-        text = box.get("text") or ""
+        cluster_count = cluster_counts.get(cluster_id, 0)
+        is_open = box.get("open") == "true"
+        text = (box.get("text") or "") if is_open else ""
         snippet = text[:200] + ("..." if len(text) > 200 else "")
 
         reprints.append({
@@ -1202,23 +1218,7 @@ def page_reprints(doc_id):
 
     reprints.sort(key=lambda r: (-r["cluster_count"], r["cluster_id"]))
 
-    debug_info = {
-        "doc_id": doc_id,
-        "series": src.get('series'),
-        "date": src.get('date'),
-        "ed": src.get('ed'),
-        "requested_seq": seq,
-        "doc_own_p1seq": doc_own_seq,
-        "query_type": query_type,
-        "unfiltered_boxes": unfiltered_count,
-        "total_boxes": len(page_boxes),
-        "filtered_out": unfiltered_count - len(page_boxes),
-        "page_image_id": _extract_iiif_image_id(src.get('page_image')),
-        "box_seqs": [b["seq"] for b in page_boxes],
-        "box_clusters": [b.get("cluster") for b in page_boxes],
-    }
-
-    resp = make_response(jsonify({"reprints": reprints, "_debug": debug_info}))
+    resp = make_response(jsonify({"reprints": reprints}))
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Cache-Control"] = "no-cache"
     return resp

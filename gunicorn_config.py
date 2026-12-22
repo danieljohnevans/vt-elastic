@@ -11,7 +11,13 @@ workers = int(os.environ.get('GUNICORN_PROCESSES', '2'))
 threads = int(os.environ.get('GUNICORN_THREADS', '8'))
 timeout = int(os.environ.get('GUNICORN_TIMEOUT', '120'))
 
-# We sit behind nginx (TLS terminated there); trust its forwarded proto so
-# request.scheme / url_for(_external=True) produce https.
-forwarded_allow_ips = '*'
+# Recycle each worker after ~500 requests. CPython rarely hands freed memory back to
+# the OS, so one large page would otherwise keep a worker's memory high for good.
+max_requests = int(os.environ.get('GUNICORN_MAX_REQUESTS', '500'))
+max_requests_jitter = 50
+
+# We sit behind nginx on the same host (TLS terminated there); trust only its
+# forwarded headers so request.scheme / url_for(_external=True) produce https
+# and nobody else can set them.
+forwarded_allow_ips = os.environ.get('GUNICORN_FORWARDED_ALLOW_IPS', '127.0.0.1')
 secure_scheme_headers = {'X-Forwarded-Proto': 'https'}

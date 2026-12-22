@@ -5,7 +5,7 @@
         <p><a href="javascript:history.back(1)" class="btn btn-primary">← Back</a></p>
 
         <h2 class="text-center">From 
-            {% if url %}
+            {% if url and open == "true" %}
                 <a href="{{ url }}" target="_blank">{{ title }}</a>
             {% else %}
                 {{ title }}
@@ -25,8 +25,7 @@
         <h4>View in Context Not Available Yet for this Paper.</h4>
         <div class="col-md-6">
                 {% for paragraph in paragraphs %}
-                    {% set highlighted_paragraph = (paragraph|replace(search_term, '<strong>' + search_term + '</strong>') if search_term else paragraph)|safe %}
-                <p>{{ highlighted_paragraph }}</p>
+                <p>{{ paragraph|highlight(search_term) }}</p>
                 {% endfor %}
             </div>
 
@@ -78,7 +77,8 @@ document.addEventListener("DOMContentLoaded", async function () {
   const canvasIndex = Math.max(0, (rawCanvasIndex || 0));
 
   const isCA = typeof corpus === "string" && (corpus.startsWith("ca") || corpus.startsWith("acdc"));
-  const viewerId = isCA ? "ca-mirador" : (corpus === "ia" ? "ia-mirador" : null);
+  const isIA = typeof corpus === "string" && corpus.startsWith("ia");
+  const viewerId = isCA ? "ca-mirador" : (isIA ? "ia-mirador" : null);
 
   if (!viewerId) return;
 
@@ -95,7 +95,7 @@ document.addEventListener("DOMContentLoaded", async function () {
   const locManifestRaw = `{{ loc_manifest_url or '' }}`;
   const locManifestUrl = locManifestRaw || null;
 
-  const manifestUrl = corpus === "ia" ? iaManifestUrl : locManifestUrl;
+  const manifestUrl = isIA ? iaManifestUrl : locManifestUrl;
   if (!manifestUrl) return;
 
   // filter out supplemental image annotations (should get rid of ocr-ish layers)
@@ -204,6 +204,10 @@ document.addEventListener("DOMContentLoaded", async function () {
     }
 
     // --- Reprints panel ---
+    const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => (
+      { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+    ));
+
     async function fetchReprintsForPage(seq) {
       const listEl = document.getElementById('reprints-list');
       if (!listEl) return;
@@ -213,7 +217,6 @@ document.addEventListener("DOMContentLoaded", async function () {
         const url = `/page-reprints/${docId}.json?seq=${seq}`;
         const resp = await fetch(url);
         const data = await resp.json();
-        if (data._debug) console.log('[reprints-debug]', data._debug);
         const reprints = data.reprints || [];
 
         if (reprints.length === 0) {
@@ -234,7 +237,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 
           let snippetHtml = '';
           if (r.open === 'true' && r.snippet) {
-            snippetHtml = `<p class="card-text small text-muted mb-1">${r.snippet}</p>`;
+            snippetHtml = `<p class="card-text small text-muted mb-1">${esc(r.snippet)}</p>`;
           } else if (r.open === 'false') {
             snippetHtml = `<p class="card-text small text-muted mb-1"><em>Proprietary — text unavailable</em></p>`;
           }
@@ -242,11 +245,11 @@ document.addEventListener("DOMContentLoaded", async function () {
           card.innerHTML = `
             <div class="card-body py-2 px-3">
               <h6 class="card-title mb-1">
-                ${r.doc_url ? `<a href="${r.doc_url}">${r.source}</a>` : r.source}
+                ${r.doc_url ? `<a href="${esc(r.doc_url)}">${esc(r.source)}</a>` : esc(r.source)}
               </h6>
-              ${meta ? `<p class="card-text small mb-1">${meta}</p>` : ''}
+              ${meta ? `<p class="card-text small mb-1">${esc(meta)}</p>` : ''}
               ${snippetHtml}
-              <a href="${r.cluster_url}" class="small">Browse ${r.cluster_count} reprints in cluster &rarr;</a>
+              <a href="${esc(r.cluster_url)}" class="small">Browse ${esc(r.cluster_count)} reprints in cluster &rarr;</a>
             </div>
           `;
 
@@ -379,6 +382,11 @@ document.addEventListener("DOMContentLoaded", async function () {
 
 
     </div>
+{% endblock %}
+
+{% block scripts %}
+    <!-- Mirador 3 has no separate stylesheet; it injects its own CSS via JS. -->
+    <script src="https://unpkg.com/mirador@3.2.0/dist/mirador.min.js"></script>
 {% endblock %}
 
 

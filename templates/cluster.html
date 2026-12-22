@@ -1,5 +1,19 @@
 {% extends "base.html" %}
 
+{% macro cluster_pager() %}
+{% if page_count > 1 %}
+<nav class="d-flex align-items-center gap-2 my-2" aria-label="Cluster pages">
+    <span>Showing witnesses {{ first + 1 }}–{{ first + titles|length }} of {{ total }} (page {{ page }} of {{ page_count }})</span>
+    {% if page > 1 %}
+        <a class="btn btn-primary btn-sm" href="{{ url_for('get_cluster', cluster_id=cluster_id, page=page - 1, search_term=search_term or None) }}">← Previous</a>
+    {% endif %}
+    {% if page < page_count %}
+        <a class="btn btn-primary btn-sm" href="{{ url_for('get_cluster', cluster_id=cluster_id, page=page + 1, search_term=search_term or None) }}">Next →</a>
+    {% endif %}
+</nav>
+{% endif %}
+{% endmacro %}
+
 {% block content %}
 
     <div class="row">
@@ -11,11 +25,13 @@
                 <a href="{{ url_for('get_cluster', cluster_id=cluster_id, download_csv=cluster_id) }}" class="btn btn-primary">Download CSV</a>
             </div>
         </div>
-        <p>Cluster size: {{ titles|length }}</p>
+        <p>Cluster size: {{ total }}</p>
+        {{ cluster_pager() }}
 
         <hr>
 
         {% for index in range(titles|length) %}
+        <div class="row witness{% if focus and uid[index] == focus %} witness-focus{% endif %}" id="w-{{ uid[index] }}">
         <h2 class="text-center">From
             {% if url[index] and open[index] == "true" %}
                 <a href="{{ url[index] }}" target="_blank">{{ titles[index] }}</a>
@@ -25,36 +41,35 @@
         </h2>
         <p class="text-center">
 
-            <b>{{ date[index] }} | 
+            <b>{{ date[index] }} |
                 {% if coverage[index] %}
                     <a href="{{ coverage[index] }}" target="_blank">{{ place[index] }}</a>
                 {% else %}
                     {{ place[index] }}
                 {% endif %}
 
-                
+
                 {% if uid[index] and open[index] == "true" %}
                 | <a href="/document/{{ uid[index] }}" target="_blank">View witness in context</a>
                 {% endif %}
 
 
             </b>
-        </p>      
-        
+        </p>
+
     {% if open[index] == "true" %}
     <div class="col-md-6">
         {% for paragraph in paragraphs[index] %}
-            {% set highlighted_paragraph = (paragraph |replace(search_term, '<b>' + search_term + '</b>') if search_term else paragraph)|safe %}
-            <p>{{ highlighted_paragraph }}</p>
+            <p>{{ paragraph|highlight(search_term) }}</p>
 
         {% endfor %}
     </div>
             <div class="col-md-6">
                 {% if corpus[index] %}
 
-                
 
-                <img src="{{ images[index] }}" alt="Thumbnail" onerror="this.style.display='none';" class="img-fluid ">
+
+                <img src="{{ images[index] }}" alt="Thumbnail" loading="lazy" onerror="this.style.display='none';" class="img-fluid ">
                 {% endif %}
             </div>
     {% elif open[index] == "false" %}
@@ -62,8 +77,22 @@
             <p>This text comes from a proprietary database and cannot be displayed due to copyright restrictions.</p>
         </div>
     {% endif %}
+        </div>
     <hr>
     {% endfor %}
+    {{ cluster_pager() }}
     <hr>
+
+{% if focus %}
+<script>
+  document.addEventListener('DOMContentLoaded', function () {
+    var el = document.getElementById({{ ('w-' ~ focus)|tojson }});
+    if (el) el.scrollIntoView({block: 'start'});
+  });
+</script>
+{% endif %}
+<style>
+  .witness-focus { background-color: #fff3cd; }
+</style>
 
 {% endblock %}

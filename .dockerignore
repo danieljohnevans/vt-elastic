@@ -1,0 +1,11 @@
+# Secrets and local notes
+.env
+notes.txt
+IMPROVEMENT_PLAN.md
+# Local environments, data and caches
+venv/
+.git/
+assets/
+__pycache__/
+*.pyc
+loc-image-cache/
