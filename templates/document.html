@@ -13,13 +13,16 @@
         </h2>
         <p class="text-center">
 
-            <b>{{ date }} | 
+            <b>{{ date }}{% if place %} |
                 {% if coverage %}
                     <a href="{{ coverage }}" target="_blank">{{ place }}</a>
                 {% else %}
                     {{ place }}
-                {% endif %}
+                {% endif %}{% endif %}
             </b>
+            {% if cluster is not none %}
+            <br><a href="{{ url_for('get_cluster', cluster_id=cluster, focus=doc_id) }}">See every reprint of this text</a>
+            {% endif %}
         </p>    
         {% if open == "true" and (not corpus.startswith('ia') and not corpus.startswith('ca') and not corpus.startswith('acdc')) %}
         <h4>View in Context Not Available Yet for this Paper.</h4>
@@ -40,30 +43,20 @@
                 <p>This text comes from a proprietary database and is unavailable due to copyright restrictions.</p>
             </div>
         
-        {% elif corpus.startswith('ia') %}
+        {% elif corpus.startswith('ia') or corpus.startswith('ca') or corpus.startswith('acdc') %}
   <div class="row" id="viewer-row">
-    <div class="col-md-3" id="reprints-panel" style="max-height: 85vh; overflow-y: auto;">
-      <h5>Reprints on this page</h5>
-      <div id="reprints-list">
-        <p class="text-muted">Loading...</p>
+    <div class="col-md-4 col-xl-3" id="reprints-panel">
+      <div id="reprint-gallery" aria-live="polite">
+        <p class="text-muted small">Loading reprints…</p>
+      </div>
+      <h6 class="mt-4 mb-2">Reprinted texts on this page</h6>
+      <div id="reprints-list" class="list-group">
+        <p class="text-muted small">Loading…</p>
       </div>
     </div>
-    <div class="col-md-9">
-      <div id="ia-mirador"></div>
-    </div>
-  </div>
-
-{% elif corpus.startswith('ca') or corpus.startswith('acdc'):
- %}
-  <div class="row" id="viewer-row">
-    <div class="col-md-3" id="reprints-panel" style="max-height: 85vh; overflow-y: auto;">
-      <h5>Reprints on this page</h5>
-      <div id="reprints-list">
-        <p class="text-muted">Loading...</p>
-      </div>
-    </div>
-    <div class="col-md-9">
-      <div id="ca-mirador"></div>
+    <div class="col-md-8 col-xl-9">
+      <div id="viewer-message" class="alert alert-warning d-none" role="alert"></div>
+      <div id="{{ 'ia-mirador' if corpus.startswith('ia') else 'ca-mirador' }}" class="vt-viewer"></div>
     </div>
   </div>
 
@@ -71,312 +64,416 @@
 
 <script type="text/javascript">
 document.addEventListener("DOMContentLoaded", async function () {
-  // server-passed bits
-  const corpus = "{{ corpus }}";
-  const rawCanvasIndex = {{ canvas_index if canvas_index is not none else 0 }};
-  const canvasIndex = Math.max(0, (rawCanvasIndex || 0));
+  // ---- Server-passed values --------------------------------------------------
+  const corpus = {{ (corpus or '')|tojson }};
+  const docId = {{ doc_id|tojson }};
+  const docSeq = {{ (canvas_index or 0)|int }};
+  const docCluster = {{ cluster|tojson }};
+  const docImage = {{ (images or '')|tojson }};
+  const manifestIdIA = {{ (manifest_id or '')|tojson }};
+  const locManifestUrl = {{ (loc_manifest_url or '')|tojson }};
 
-  const isCA = typeof corpus === "string" && (corpus.startsWith("ca") || corpus.startsWith("acdc"));
-  const isIA = typeof corpus === "string" && corpus.startsWith("ia");
+  const isCA = corpus.startsWith("ca") || corpus.startsWith("acdc");
+  const isIA = corpus.startsWith("ia");
   const viewerId = isCA ? "ca-mirador" : (isIA ? "ia-mirador" : null);
+  if (!viewerId || !document.getElementById(viewerId)) return;
 
-  if (!viewerId) return;
+  const galleryEl = document.getElementById('reprint-gallery');
+  const listEl = document.getElementById('reprints-list');
+  const messageEl = document.getElementById('viewer-message');
 
-  const mountEl = document.getElementById(viewerId);
-  if (!mountEl) {
-    console.error("Missing viewer container:", viewerId, "corpus:", corpus);
+  // OCR text, titles and places are data, never markup.
+  const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+  const SMALL_WORDS = new Set(['a', 'an', 'and', 'at', 'for', 'in', 'of', 'on', 'or', 'the', 'to']);
+  const newspaperTitle = (s) => String(s || '').replace(/\.\s*$/, '').split(' ').map((w, i) =>
+    (i > 0 && SMALL_WORDS.has(w.toLowerCase())) ? w.toLowerCase() : w.charAt(0).toUpperCase() + w.slice(1)
+  ).join(' ');
+  const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
+
+  function showViewerMessage(text) {
+    messageEl.textContent = text;
+    messageEl.classList.remove('d-none');
+  }
+
+  // ---- Reprint panel (works even if the page image can't load) ---------------
+  const previewCache = {};
+  let selectedCluster = null;
+  let pageReprints = [];
+  let viewer = null;   // set once Mirador is up: { instance, windowId }
+
+  function renderGallery(d) {
+    const others = Math.max(d.newspapers - 1, 0);
+    const more = Math.max(d.witnesses - 1 - d.samples.length, 0);
+    let head;
+    if (others > 0) {
+      head = `This text was likely reprinted in at least <strong>${plural(others, 'other newspaper')}</strong>`;
+    } else if (d.witnesses > 1) {
+      head = `This text was likely reprinted <strong>${plural(d.witnesses - 1, 'other time')}</strong>`;
+    } else {
+      head = 'No other reprints of this text have been found.';
+    }
+    const figures = d.samples.map((s) => `
+      <figure class="reprint-thumb">
+        <a href="${esc(s.doc_url)}" title="Open this reprint">
+          <img src="${esc(s.thumb)}" loading="lazy"
+               alt="${esc(`Reprint in ${newspaperTitle(s.source)}, ${s.date}`)}"
+               onerror="this.closest('figure').classList.add('no-image')">
+        </a>
+        <figcaption><em>${esc(newspaperTitle(s.source))}</em><br>${esc(s.place)}${s.date ? ` (${esc(s.date)})` : ''}</figcaption>
+      </figure>`).join('');
+    const moreLink = more > 0
+      ? `browse ${plural(more, 'more likely reprint')}…`
+      : 'see every reprint of this text';
+    return `
+      <p class="gallery-head">${head}</p>
+      ${figures ? `<p class="gallery-sub">Likely Chronicling America reprints:</p><div class="reprint-grid">${figures}</div>` : ''}
+      ${d.witnesses > 1 ? `<p class="gallery-more"><a href="${esc(d.cluster_url)}">${moreLink}</a></p>` : ''}
+      <p class="gallery-credit">From the <em>Viral Texts Project</em>. Learn more about reprint detection at
+        <a href="https://viraltexts.org" target="_blank" rel="noopener">viraltexts.org</a>.</p>`;
+  }
+
+  async function showClusterPreview(clusterId, excludeId) {
+    if (clusterId === null || clusterId === undefined) {
+      galleryEl.innerHTML = '';
+      return;
+    }
+    const key = `${clusterId}|${excludeId || ''}`;
+    selectedCluster = String(clusterId);
+    markActiveCard();
+    if (!previewCache[key]) galleryEl.innerHTML = '<p class="text-muted small">Loading reprints…</p>';
+    try {
+      if (!previewCache[key]) {
+        const qs = excludeId ? `?exclude=${encodeURIComponent(excludeId)}` : '';
+        const resp = await fetch(`/cluster-preview/${encodeURIComponent(clusterId)}.json${qs}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        previewCache[key] = await resp.json();
+      }
+      if (selectedCluster === String(clusterId)) galleryEl.innerHTML = renderGallery(previewCache[key]);
+    } catch (e) {
+      console.error('[viewer] preview failed', e);
+      if (selectedCluster === String(clusterId)) {
+        galleryEl.innerHTML = '<p class="text-danger small">Couldn’t load the reprints of this text.</p>';
+      }
+    }
+  }
+
+  function markActiveCard() {
+    listEl.querySelectorAll('.reprint-card').forEach((card) => {
+      const active = card.dataset.clusterId === selectedCluster;
+      card.classList.toggle('is-selected', active);
+      card.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+
+  function selectText(clusterId, esId, { zoom = false, fromViewer = false } = {}) {
+    showClusterPreview(clusterId, esId);
+    if (!fromViewer && viewer) focusClusterInViewer(String(clusterId), zoom);
+  }
+
+  async function fetchReprintsForPage(seq) {
+    listEl.innerHTML = '<p class="text-muted small">Loading…</p>';
+    try {
+      const resp = await fetch(`/page-reprints/${encodeURIComponent(docId)}.json?seq=${seq}`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      pageReprints = (await resp.json()).reprints || [];
+    } catch (e) {
+      console.error('[viewer] page reprints failed', e);
+      listEl.innerHTML = '<p class="text-danger small">Couldn’t load the reprinted texts on this page.</p>';
+      return;
+    }
+    if (!pageReprints.length) {
+      listEl.innerHTML = '<p class="text-muted small">No reprinted texts found on this page.</p>';
+      return;
+    }
+    listEl.innerHTML = '';
+    pageReprints.forEach((r) => {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'list-group-item list-group-item-action reprint-card';
+      card.dataset.clusterId = String(r.cluster_id);
+      const opening = r.open === 'true' && r.snippet
+        ? r.snippet.replace(/\s+/g, ' ').slice(0, 90) + (r.snippet.length > 90 ? '…' : '')
+        : (r.open === 'false' ? 'Proprietary text' : `Text in cluster ${r.cluster_id}`);
+      card.innerHTML = `
+        <span class="d-block small">${esc(opening)}</span>
+        <span class="d-block small text-muted">${esc(plural(r.cluster_count || 0, 'reprint'))}</span>`;
+      card.addEventListener('click', () => selectText(r.cluster_id, r.es_id, { zoom: true }));
+      listEl.appendChild(card);
+    });
+    markActiveCard();
+  }
+
+  // Start the panel on the text this page is about.
+  selectedCluster = docCluster === null ? null : String(docCluster);
+  showClusterPreview(docCluster, docId);
+
+  // ---- Page image viewer -------------------------------------------------------
+  const manifestUrl = isIA ? `https://iiif.archive.org/iiif/3/${manifestIdIA}/manifest.json` : locManifestUrl;
+  let manifest = null;
+  try {
+    if (!manifestUrl) throw new Error('no manifest URL');
+    const r = await fetch(manifestUrl);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    manifest = await r.json();
+  } catch (e) {
+    console.error('[viewer] manifest failed', e);
+  }
+
+  const canvases = Array.isArray(manifest?.items) ? manifest.items : (manifest?.sequences?.[0]?.canvases || []);
+  const canvasIdOf = (c) => c.id || c['@id'];
+  // Our CA manifests label each canvas with its issue page number (vt_seq); otherwise
+  // fall back to position (CA pages are 1-based, IA canvases 0-based).
+  const seqOf = (c, i) => (typeof c.vt_seq === 'number' ? c.vt_seq : (isCA ? i + 1 : i));
+  const seqByCanvas = {};
+  const dimsByCanvas = {};
+  canvases.forEach((c, i) => {
+    const id = canvasIdOf(c);
+    if (!id) return;
+    seqByCanvas[id] = seqOf(c, i);
+    const res = c.images?.[0]?.resource;
+    dimsByCanvas[id] = { width: c.width || res?.width || 0, height: c.height || res?.height || 0 };
+  });
+
+  let startIndex = canvases.findIndex((c, i) => seqOf(c, i) === docSeq);
+  if (startIndex < 0) startIndex = isCA ? Math.max(0, docSeq - 1) : Math.max(0, docSeq);
+  const startCanvas = canvases[startIndex];
+
+  if (!startCanvas) {
+    showViewerMessage(manifest
+      ? "This page isn't available in the image viewer."
+      : "The page image can't be loaded right now. Please try again in a few minutes.");
+    fetchReprintsForPage(docSeq);
     return;
   }
 
-  // build manifest URL per corpus
-  const iaManifestUrl = `https://iiif.archive.org/iiif/3/{{ manifest_id }}/manifest.json`;
-
-  // LOC (Chronicling America) and acdc. might need others.
-  const locManifestRaw = `{{ loc_manifest_url or '' }}`;
-  const locManifestUrl = locManifestRaw || null;
-
-  const manifestUrl = isIA ? iaManifestUrl : locManifestUrl;
-  if (!manifestUrl) return;
-
   // filter out supplemental image annotations (should get rid of ocr-ish layers)
   const noSupplementing = (annotation) => annotation.motivation !== 'supplementing';
-
   const ReprintsTranslationPlugin = {
     id: 'reprints-translation',
-    config: {
-      translations: {
-        en: {
-          annotations: 'Explore reprints on this page'
-        }
-      }
-    }
+    config: { translations: { en: { annotations: 'Explore reprints on this page' } } },
   };
 
-  function setupMirador(manifestId, viewerId, itemCanvasIndex) {
-    const instance = Mirador.viewer({
-      id: viewerId,
-      windows: [{ manifestId, canvasIndex: itemCanvasIndex, view: 'single' }],
-      window: {
-        defaultView: 'single',
-        highlightAllAnnotations: false,
-        forceDrawAnnotations: true,
-        defaultSideBarPanel: 'annotations',
-        sideBarOpen: false,
-        canvasAnnotations: true,
-        sideBarOpenByDefault: false,
+  const instance = Mirador.viewer({
+    id: viewerId,
+    windows: [{ manifestId: manifestUrl, canvasIndex: startIndex, view: 'single' }],
+    window: {
+      defaultView: 'single',
+      highlightAllAnnotations: false,
+      forceDrawAnnotations: true,
+      defaultSideBarPanel: 'annotations',
+      sideBarOpen: false,
+      canvasAnnotations: true,
+      sideBarOpenByDefault: false,
+    },
+    workspaceControlPanel: { enabled: false },
+    annotation: { filter: noSupplementing },
+    theme: {
+      palette: {
+        annotations: {
+          hidden: { globalAlpha: 0 },
+          default: { strokeStyle: '#d9534f', globalAlpha: 1 },
+          hovered: { strokeStyle: '#0d6efd', globalAlpha: 1 },
+          // Mirador fills a box when its style has fillStyle: the selected text gets a
+          // translucent blue highlight.
+          selected: { fillStyle: '#0d6efd', globalAlpha: 0.25 },
+        },
       },
-      workspaceControlPanel: { enabled: false },
-      annotation: { filter: noSupplementing },
-    }, [ReprintsTranslationPlugin]);
+    },
+  }, [ReprintsTranslationPlugin]);
 
-    return new Promise((resolve) => {
-      const poll = () => {
-        const ids = Object.keys(instance.store.getState()?.windows || {});
-        if (ids.length) return resolve({ instance, windowId: ids[0] });
-        setTimeout(poll, 100);
-      };
-      poll();
-    });
+  const windowId = await new Promise((resolve) => {
+    let done = false;
+    let unsubscribe = () => {};
+    const check = () => {
+      const ids = Object.keys(instance.store.getState()?.windows || {});
+      if (!done && ids.length) {
+        done = true;
+        unsubscribe();
+        resolve(ids[0]);
+      }
+    };
+    unsubscribe = instance.store.subscribe(check);
+    check();
+  });
+  viewer = { instance, windowId };
+
+  function currentCanvasId() {
+    return instance.store.getState().windows?.[windowId]?.canvasId || canvasIdOf(startCanvas);
   }
 
-  try {
-    // lc uses iiif v2, ia uses v3.
-    const r = await fetch(manifestUrl);
-    const manifest = await r.json();
+  function requestAnnotationsForCanvas(canvasId) {
+    const seq = seqByCanvas[canvasId];
+    if (seq === undefined) return;
+    const dims = dimsByCanvas[canvasId] || {};
+    const annoUrl = `/annotations/${encodeURIComponent(docId)}.json`
+      + `?canvasId=${encodeURIComponent(canvasId)}&seq=${seq}`
+      + `&canvas_w=${dims.width || 0}&canvas_h=${dims.height || 0}`;
+    instance.store.dispatch(Mirador.actions.requestAnnotation(canvasId, annoUrl));
+  }
 
-    // try IIIF v3 first (items), else v2 (sequences[0].canvases)
-    const canvases = Array.isArray(manifest?.items)
-      ? manifest.items
-      : (manifest?.sequences?.[0]?.canvases || []);
+  // Annotation ids look like "<canvas>#anno-c<cluster>-box-<seq>-<n>".
+  const clusterOfAnnotation = (id) => (/#anno-c(-?\d+)-/.exec(id || '') || [])[1] || null;
 
-    // map canvasId -> index so we can compute seq later
-    const canvasIndexById = {};
-    canvases.forEach((c, i) => {
-      const cid = c.id || c['@id'];
-      if (cid) canvasIndexById[cid] = i;
-    });
+  function annotationItems(canvasId) {
+    const pages = instance.store.getState().annotations?.[canvasId] || {};
+    return Object.values(pages).flatMap((p) => p?.json?.items || []);
+  }
 
-    let effectiveIndex = canvasIndex;
-    if (isCA) {
-      // your existing off-by-one fix for LOC
-      effectiveIndex = Math.max(0, canvasIndex - 1);
-    }
+  let pendingCluster = null;
+  let lastSelectedId = null;
 
-    const page = canvases?.[effectiveIndex];
-    if (!page) {
-      console.warn("Canvas index out of range:", effectiveIndex, canvases.length);
+  function focusClusterInViewer(clusterId, zoom) {
+    const item = annotationItems(currentCanvasId()).find((a) => clusterOfAnnotation(a.id) === clusterId);
+    if (!item) {
+      pendingCluster = clusterId;   // select it once this page's boxes arrive
       return;
     }
+    pendingCluster = null;
+    lastSelectedId = item.id;
+    instance.store.dispatch(Mirador.actions.selectAnnotation(windowId, item.id));
+    const xywh = (item.target || '').split('#xywh=')[1];
+    if (!zoom || !xywh) return;
+    const [bx, by, bw, bh] = xywh.split(',').map(Number);
+    if (bw > 0 && bh > 0) {
+      instance.store.dispatch(Mirador.actions.updateViewport(windowId, {
+        x: bx + bw / 2, y: by + bh / 2, zoom: 0.8 / Math.max(bw, bh),
+      }));
+    }
+  }
 
-    // canvas dimensions
-    const dims = (() => {
-      if (page.width && page.height) return { width: page.width, height: page.height };
-      const res = page.images?.[0]?.resource;
-      return { width: (res?.width || 0), height: (res?.height || 0) };
-    })();
+  let lastCanvasId = currentCanvasId();
+  requestAnnotationsForCanvas(lastCanvasId);
+  fetchReprintsForPage(seqByCanvas[lastCanvasId] ?? docSeq);
+  if (docCluster !== null) pendingCluster = String(docCluster);
 
-    const { instance, windowId } = await setupMirador(manifestUrl, viewerId, effectiveIndex);
-
-    // current canvasId once Mirador is up
+  instance.store.subscribe(() => {
     const state = instance.store.getState();
-    let currentCanvasId =
-      state.windows?.[windowId]?.canvasId || page.id || page['@id'];
+    const win = state.windows?.[windowId];
+    if (!win) return;
 
-    const clustersCsv = '';
-    const docId = "{{ doc_id }}";
-
-    function requestAnnotationsForCanvas(canvasId) {
-      const idx = canvasIndexById[canvasId];
-      if (idx == null) return;
-
-      const seq = isCA ? (idx + 1) : idx;
-
-      const annoUrl =
-        `/annotations/${docId}.json` +
-        `?canvasId=${encodeURIComponent(canvasId)}` +
-        `&seq=${seq}` +
-        `&canvas_w=${dims.width}&canvas_h=${dims.height}` +
-        (clustersCsv ? `&clusters=${clustersCsv}` : '');
-
-      instance.store.dispatch(
-        Mirador.actions.requestAnnotation(canvasId, annoUrl)
-      );
+    // Page changed: load that page's boxes and its list of reprinted texts.
+    if (win.canvasId && win.canvasId !== lastCanvasId) {
+      lastCanvasId = win.canvasId;
+      requestAnnotationsForCanvas(win.canvasId);
+      if (seqByCanvas[win.canvasId] !== undefined) fetchReprintsForPage(seqByCanvas[win.canvasId]);
     }
 
-    // --- Reprints panel ---
-    const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => (
-      { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
-    ));
+    // Boxes arrived for a text waiting to be highlighted.
+    if (pendingCluster && annotationItems(lastCanvasId).length) {
+      focusClusterInViewer(pendingCluster, false);
+    }
 
-    async function fetchReprintsForPage(seq) {
-      const listEl = document.getElementById('reprints-list');
-      if (!listEl) return;
-      listEl.innerHTML = '<p class="text-muted">Loading reprints...</p>';
-
-      try {
-        const url = `/page-reprints/${docId}.json?seq=${seq}`;
-        const resp = await fetch(url);
-        const data = await resp.json();
-        const reprints = data.reprints || [];
-
-        if (reprints.length === 0) {
-          listEl.innerHTML = '<p class="text-muted">No reprints found on this page.</p>';
-          return;
-        }
-
-        listEl.innerHTML = '';
-        reprints.forEach((r, i) => {
-          const card = document.createElement('div');
-          card.className = 'card mb-2';
-          card.style.cursor = 'pointer';
-          card.dataset.clusterId = r.cluster_id;
-
-          const dateStr = r.date || '';
-          const placeStr = r.place || '';
-          const meta = [dateStr, placeStr].filter(Boolean).join(' · ');
-
-          let snippetHtml = '';
-          if (r.open === 'true' && r.snippet) {
-            snippetHtml = `<p class="card-text small text-muted mb-1">${esc(r.snippet)}</p>`;
-          } else if (r.open === 'false') {
-            snippetHtml = `<p class="card-text small text-muted mb-1"><em>Proprietary — text unavailable</em></p>`;
-          }
-
-          card.innerHTML = `
-            <div class="card-body py-2 px-3">
-              <h6 class="card-title mb-1">
-                ${r.doc_url ? `<a href="${esc(r.doc_url)}">${esc(r.source)}</a>` : esc(r.source)}
-              </h6>
-              ${meta ? `<p class="card-text small mb-1">${esc(meta)}</p>` : ''}
-              ${snippetHtml}
-              <a href="${esc(r.cluster_url)}" class="small">Browse ${esc(r.cluster_count)} reprints in cluster &rarr;</a>
-            </div>
-          `;
-
-          card.addEventListener('click', (e) => {
-            if (e.target.tagName === 'A') return; // let links work normally
-            listEl.querySelectorAll('.card').forEach(c => c.classList.remove('active'));
-            card.classList.add('active');
-            highlightAnnotationForCluster(r.cluster_id);
-          });
-
-          listEl.appendChild(card);
-        });
-      } catch (e) {
-        console.error('Failed to load reprints:', e);
-        listEl.innerHTML = '<p class="text-danger">Failed to load reprints.</p>';
+    // A box was clicked in the viewer: show that text's reprints.
+    const selectedId = win.selectedAnnotationId;
+    if (selectedId && selectedId !== lastSelectedId) {
+      lastSelectedId = selectedId;
+      const clusterId = clusterOfAnnotation(selectedId);
+      if (clusterId && clusterId !== selectedCluster) {
+        const match = pageReprints.find((r) => String(r.cluster_id) === clusterId);
+        selectText(clusterId, match ? match.es_id : null, { fromViewer: true });
       }
     }
+  });
 
-    function highlightAnnotationForCluster(clusterId) {
-      const state = instance.store.getState();
-      const annos = state.annotations || {};
-      const clusterStr = String(clusterId);
-
-      for (const [canvasId, annoData] of Object.entries(annos)) {
-        for (const [annoPageUrl, pageData] of Object.entries(annoData || {})) {
-          const items = pageData?.json?.items || [];
-          for (const item of items) {
-            const bodyTexts = (item.body || []).map(b => b.value || '').join(' ');
-            if (bodyTexts.includes(`Cluster ${clusterStr}`)) {
-              instance.store.dispatch(
-                Mirador.actions.selectAnnotation(windowId, item.id)
-              );
-              // Zoom to the annotation bounding box
-              const xywh = (item.target || '').split('#xywh=')[1];
-              if (xywh) {
-                const [bx, by, bw, bh] = xywh.split(',').map(Number);
-                if (bw > 0 && bh > 0) {
-                  const center = { x: bx + bw / 2, y: by + bh / 2 };
-                  const zoom = 1.0 / Math.max(bw, bh);
-                  setTimeout(() => {
-                    instance.store.dispatch(
-                      Mirador.actions.updateViewport(windowId, {
-                        x: center.x, y: center.y, zoom: zoom
-                      })
-                    );
-                  }, 300);
-                }
-              }
-              return;
-            }
-          }
-        }
-      }
-    }
-
-    // Initial load
-    const initialSeq = isCA ? (effectiveIndex + 1) : effectiveIndex;
-    setTimeout(() => {
-      requestAnnotationsForCanvas(currentCanvasId);
-      fetchReprintsForPage(initialSeq);
-    }, 200);
-
-    let lastCanvasId = currentCanvasId;
-    instance.store.subscribe(() => {
-      const state = instance.store.getState();
-      const win = state.windows?.[windowId];
-      if (!win) return;
-
-      const newCanvasId = win.canvasId;
-      if (newCanvasId && newCanvasId !== lastCanvasId) {
-        lastCanvasId = newCanvasId;
-        requestAnnotationsForCanvas(newCanvasId);
-
-        const idx = canvasIndexById[newCanvasId];
-        if (idx != null) {
-          const seq = isCA ? (idx + 1) : idx;
-          fetchReprintsForPage(seq);
-        }
-      }
-    });
-
-    // zoom on images
-    const m = ("{{ images or '' }}".match(/\/pct:([\d.]+),([\d.]+),([\d.]+),([\d.]+)\//) || []);
-    if (m.length === 5 && dims.width && dims.height) {
-      const pct = { x:+m[1], y:+m[2], w:+m[3], h:+m[4] };
-      const px  = {
-        x: (pct.x/100)*dims.width,
-        y: (pct.y/100)*dims.height,
-        w: (pct.w/100)*dims.width,
-        h: (pct.h/100)*dims.height,
-      };
-      const center = { x: px.x + px.w/2, y: px.y + px.h/2 };
-      const action = Mirador.actions.updateViewport(windowId, {
-        x: center.x, y: center.y, zoom: 0.5/px.w
-      });
-      setTimeout(() => instance.store.dispatch(action), 600);
-    }
-  } catch (e) {
-    console.error('[M3] Mirador error:', e);
+  // Open on this witness's region of the page. The image viewer resets to the whole
+  // page when the image finishes opening, so re-apply until the viewer reports our zoom.
+  const m = docImage.match(/\/pct:([\d.]+),([\d.]+),([\d.]+),([\d.]+)\//);
+  const startDims = dimsByCanvas[canvasIdOf(startCanvas)] || {};
+  if (m && startDims.width && startDims.height) {
+    const px = {
+      x: (+m[1] / 100) * startDims.width, y: (+m[2] / 100) * startDims.height,
+      w: (+m[3] / 100) * startDims.width, h: (+m[4] / 100) * startDims.height,
+    };
+    const target = { x: px.x + px.w / 2, y: px.y + px.h / 2, zoom: 0.5 / px.w };
+    const applyZoom = (triesLeft) => {
+      instance.store.dispatch(Mirador.actions.updateViewport(windowId, target));
+      if (triesLeft <= 0) return;
+      setTimeout(() => {
+        const v = instance.store.getState().viewers?.[windowId];
+        if (!v || Math.abs((v.zoom || 0) - target.zoom) > target.zoom * 0.05) applyZoom(triesLeft - 1);
+      }, 800);
+    };
+    setTimeout(() => applyZoom(6), 400);
   }
 });
 </script>
 
-
-
 <style>
-  [data-annotation-id] rect {
-    stroke: rgba(255,0,0,0.9) !important;
-    stroke-width: 3 !important;
-    fill: rgba(255,0,0,0.10) !important;
-  }
   #ia-mirador, #ca-mirador {
+    position: relative;
     min-height: 80vh;
   }
   #reprints-panel {
+    max-height: 85vh;
+    overflow-y: auto;
     border-right: 1px solid #dee2e6;
     padding-right: 1rem;
   }
-  #reprints-panel .card {
-    border-left: 3px solid #0d6efd;
+  .gallery-head {
+    font-family: var(--header-font);
+    font-size: 1.15rem;
+    line-height: 1.35;
+    margin-bottom: .75rem;
   }
-  #reprints-panel .card:hover {
-    background-color: #f8f9fa;
+  .gallery-sub {
+    font-size: 1rem;
+    margin-bottom: .5rem;
   }
-  #reprints-panel .card.active {
-    border-left-color: #dc3545;
-    background-color: #fff3cd;
+  .reprint-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: .75rem;
+  }
+  .reprint-thumb {
+    margin: 0;
+    font-size: .75rem;
+    line-height: 1.3;
+    text-align: center;
+  }
+  .reprint-thumb img {
+    display: block;
+    width: 100%;
+    aspect-ratio: 4 / 5;
+    object-fit: cover;
+    object-position: top;
+    border: 1px solid #dee2e6;
+    background: #f8f9fa;
+    margin-bottom: .25rem;
+  }
+  .reprint-thumb.no-image img {
+    display: none;
+  }
+  .reprint-thumb.no-image a::before {
+    content: "Image unavailable";
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    aspect-ratio: 4 / 5;
+    margin-bottom: .25rem;
+    border: 1px solid #dee2e6;
+    background: #f8f9fa;
+    color: #6c757d;
+  }
+  .gallery-more {
+    margin: .75rem 0 .5rem;
+    font-size: 1.05rem;
+    font-style: italic;
+    text-align: center;
+  }
+  .gallery-credit {
+    font-size: .8rem;
+    color: #6c757d;
+    text-align: center;
+  }
+  #reprints-panel .reprint-card {
+    border-left: 3px solid transparent;
+    text-align: left;
+  }
+  #reprints-panel .reprint-card.is-selected {
+    border-left-color: #0d6efd;
+    background-color: #e7f1ff;
   }
 </style>
 
@@ -388,6 +485,3 @@ document.addEventListener("DOMContentLoaded", async function () {
     <!-- Mirador 3 has no separate stylesheet; it injects its own CSS via JS. -->
     <script src="https://unpkg.com/mirador@3.2.0/dist/mirador.min.js"></script>
 {% endblock %}
-
-
-

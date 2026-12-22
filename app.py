@@ -166,6 +166,8 @@ def _query_string_clause(query: str) -> dict:
         "default_operator": "AND",
         "analyze_wildcard": True,
         "allow_leading_wildcard": False,
+        "fuzzy_prefix_length": 2,
+        "fuzzy_max_expansions": 10,
         "lenient": True,
     }}
 
@@ -176,6 +178,8 @@ def _simple_query_clause(query: str) -> dict:
         "query": query,
         "fields": ["text"],
         "default_operator": "and",
+        "fuzzy_prefix_length": 2,
+        "fuzzy_max_expansions": 10,
         "lenient": True,
     }}
 
@@ -192,6 +196,12 @@ _PHASE1_FILTER_PATH = [
     "aggregations.cluster-count.buckets.total_size.value",
     "aggregations.cluster-count.buckets.min_date.value_as_string",
     "aggregations.cluster-count.buckets.max_date.value_as_string",
+    "aggregations.cluster-count.buckets.best_score.value",
+    "aggregations.corpus-agg.buckets.key",
+    "aggregations.corpus-agg.buckets.doc_count",
+    "aggregations.open-agg.buckets.key",
+    "aggregations.open-agg.buckets.doc_count",
+    "aggregations.cluster-total.value",
 ]
 
 
@@ -230,8 +240,12 @@ def handle_search():
     if 'id' in filters:
         filter_clauses.append({"term": {"id.keyword": filters['id']}})
     if 'year' in filters:
-        year = filters['year']
-        filter_clauses.append({"range": {"date": {"gte": f"{year}-01-01", "lte": f"{year}-12-31"}}})
+        first_year, last_year = filters['year']
+        filter_clauses.append({"range": {"date": {"gte": f"{first_year}-01-01", "lte": f"{last_year}-12-31"}}})
+    if 'collection' in filters:
+        filter_clauses.append({"term": {"corpus.keyword": filters['collection']}})
+    if 'access' in filters:
+        filter_clauses.append({"term": {"open.keyword": "true" if filters['access'] == 'open' else "false"}})
 
     # ---- Phase 1: cheap aggregations -------------------------------------
     # Facets + the FULL list of matching clusters (key, matching count, total
@@ -239,22 +253,30 @@ def handle_search():
     # sort and paginate across every matching cluster, not just the top N.
     # The request body is identical across pages and sorts, so Elasticsearch's
     # shard request cache answers repeats (page 2, re-sorts) in well under a second.
+    cluster_subaggs = {
+        'total_size': {'max': {'field': 'size'}},
+        'min_date': {'min': {'field': 'date'}},
+        'max_date': {'max': {'field': 'date'}},
+    }
+    if sort_by == 'best':
+        # Best-matching witness per cluster; only computed for this sort (it changes the
+        # request, so the other sorts keep sharing one cached request).
+        cluster_subaggs['best_score'] = {'max': {'script': {'source': '_score'}}}
     phase1_aggs = {
-        'category-agg': {'terms': {'field': 'topdiv.keyword'}},
+        'category-agg': {'terms': {'field': 'topdiv.keyword', 'size': 50}},
         'year-agg': {'date_histogram': {'field': 'date', 'calendar_interval': 'year', 'format': 'yyyy'}},
+        'corpus-agg': {'terms': {'field': 'corpus.keyword', 'size': 50}},
+        'open-agg': {'terms': {'field': 'open.keyword', 'size': 5}},
+        'cluster-total': {'cardinality': {'field': 'cluster', 'precision_threshold': 40000}},
         'cluster-count': {
             'terms': {'field': 'cluster', 'order': {'_count': 'desc'}, 'size': MAX_CLUSTERS},
-            'aggs': {
-                'total_size': {'max': {'field': 'size'}},
-                'min_date': {'min': {'field': 'date'}},
-                'max_date': {'max': {'field': 'date'}},
-            },
+            'aggs': cluster_subaggs,
         },
     }
 
     def run_phase1(clause):
         return es.search(body={"query": {"bool": {"must": [clause], "filter": filter_clauses}},
-                               "aggs": phase1_aggs, "size": 0},
+                               "aggs": phase1_aggs, "size": 0, "track_total_hits": True},
                          filter_path=_PHASE1_FILTER_PATH)
 
     text_clause = _query_string_clause(safe_query) if safe_query else {"match_all": {}}
@@ -274,25 +296,28 @@ def handle_search():
                                          "bracket, or a trailing AND/OR, and try again."), 400
         notes.insert(0, SYNTAX_FALLBACK_NOTE)
 
+    # Facets, most reprints first (Year stays chronological).
     aggs = {
-        'Location': {
-            b['key']: b['doc_count']
-            for b in sorted(_agg_buckets(results, 'category-agg'), key=lambda b: b['key'])
-        },
+        'Location': {b['key']: b['doc_count'] for b in _agg_buckets(results, 'category-agg')},
         'Year': {
             b['key_as_string']: b['doc_count']
             for b in _agg_buckets(results, 'year-agg') if b['doc_count'] > 0
         },
+        'Collection': {b['key']: b['doc_count'] for b in _agg_buckets(results, 'corpus-agg')},
+        'Access': {b['key']: b['doc_count'] for b in _agg_buckets(results, 'open-agg')
+                   if b['key'] in ('true', 'false')},
     }
+    cluster_estimate = int(((results.get('aggregations') or {}).get('cluster-total') or {}).get('value') or 0)
 
-    # One compact row per matching cluster:
-    # (cluster id, matching reprints, total reprints in cluster, min date, max date)
+    # One compact row per matching cluster: (cluster id, matching reprints,
+    # total reprints in cluster, min date, max date, best match score or None)
     clusters = []
     for b in _agg_buckets(results, 'cluster-count'):
         min_raw = (b.get('min_date') or {}).get('value_as_string')
         max_raw = (b.get('max_date') or {}).get('value_as_string')
         clusters.append((b['key'], b['doc_count'], int((b.get('total_size') or {}).get('value') or 0),
-                         min_raw[:10] if min_raw else None, max_raw[:10] if max_raw else None))
+                         min_raw[:10] if min_raw else None, max_raw[:10] if max_raw else None,
+                         (b.get('best_score') or {}).get('value')))
 
     # ---- Order the full cluster list, then paginate ----------------------
     def _year(value):
@@ -304,6 +329,7 @@ def handle_search():
         "asc_count":    (lambda c: c[1], False),
         "desc_cluster": (lambda c: c[2], True),
         "asc_cluster":  (lambda c: c[2], False),
+        "best":         (lambda c: (c[5] or 0, c[1]), True),
     }
     sort_key, reverse = sort_keys.get(sort_by, (lambda c: c[1], True))  # "count" / "desc_count"
     clusters.sort(key=sort_key, reverse=reverse)
@@ -375,11 +401,12 @@ def handle_search():
             cluster_date_info[bucket["key"]] = {
                 "min_date": min_raw[:10] if min_raw else None,
                 "max_date": max_raw[:10] if max_raw else None,
+                "count": bucket["doc_count"],
             }
 
     # ---- Build the ordered results dict for this page --------------------
     clusters_results = {}
-    for cid, matching, total_size, min_date, max_date in page_items:
+    for cid, matching, total_size, min_date, max_date, _ in page_items:
         hit = rep_by_cluster.get(cid, {})
         src = hit.get('_source', {})
         dates = cluster_date_info.get(cid, {"min_date": min_date, "max_date": max_date})
@@ -389,7 +416,7 @@ def handle_search():
             'date': src.get('date'),
             'count': matching,
             'open': src.get('open'),
-            'doc_count': src.get('size', total_size),
+            'doc_count': dates.get('count') or src.get('size', total_size),
             'city': src.get('city'),
             'min_date': dates['min_date'],
             'max_date': dates['max_date'],
@@ -403,6 +430,10 @@ def handle_search():
                            aggs=aggs,
                            clusters_results=clusters_results,
                            cluster_total=len(clusters),
+                           cluster_estimate=cluster_estimate,
+                           max_clusters=MAX_CLUSTERS,
+                           chips=_filter_chips(query, filters),
+                           collection_names=COLLECTION_NAMES,
                            notice=" ".join(notes) or None)
 
 
@@ -416,8 +447,8 @@ def get_document(id):
     loc_manifest_url = None
     if corpus.startswith(('ca', 'acdc')):
         try:
-            # LOC's own manifest.json is Cloudflare-blocked; serve our own,
-            # built from the still-reachable ?fo=json item API.
+            # LOC's manifest.json is Cloudflare-blocked and its item API rate-limits
+            # us, so we serve our own manifest built from the index.
             loc_manifest_url = url_for(
                 'ca_manifest',
                 lccn=_lccn_from_series(src.get('series')),
@@ -434,7 +465,7 @@ def get_document(id):
                            paragraphs=(src.get('text') or '').split('\n') if is_open else [],
                            images=src.get('page_image') if is_open else None,
                            url=src.get('url') if is_open else None,
-                           place=src.get('placeOfPublication'),
+                           place=src.get('placeOfPublication') or '',
                            coverage=src.get('coverage'),
                            date=src.get('date'),
                            open=src.get('open'),
@@ -445,6 +476,7 @@ def get_document(id):
                            series=src.get('series'),
                            ed=src.get('ed'),
                            pp=src.get('pp'),
+                           cluster=src.get('cluster'),
                            doc_id=id,
                            loc_manifest_url=loc_manifest_url)
 
@@ -537,7 +569,7 @@ def get_cluster(cluster_id):
         'cluster.html',
         titles=[d.get('source', '') for d in cluster],
         paragraphs=[(d.get('text') or '').split('\n') if is_open(d) else [] for d in cluster],
-        place=[d.get('placeOfPublication', '') for d in cluster],
+        place=[d.get('placeOfPublication') or '' for d in cluster],
         date=[d.get('date', '') for d in cluster],
         open=[d.get('open', '') for d in cluster],
         url=[d.get('url', '') if is_open(d) else '' for d in cluster],
@@ -566,40 +598,114 @@ def _normalize_quotes(s: str) -> str:
     return s.translate(_SMART_QUOTE_MAP) if s else s
 
 
+# Filter tokens a query may contain (location:'X' and cluster:'N' keep their quotes).
+FILTER_TOKENS = {
+    'location':   r"location:'([^']*)'",
+    'year':       r"\byear:(\d{4})(?:\s*-\s*(\d{4}))?",
+    'cluster':    r"cluster:'(\d+)'",
+    'collection': r"\bcollection:([\w-]+)",
+    'access':     r"\baccess:(open|proprietary)\b",
+    'id':         r'\bid:"([^"]+)"|\bid:(\S+)',
+}
+
+# Friendly names for the `corpus` codes (shown in the Collection facet and chips).
+COLLECTION_NAMES = {
+    'ca': 'Chronicling America',
+    'ca-new': 'Chronicling America (ca-new)',
+    'acdc': 'Chronicling America (acdc)',
+    'gtr': 'Chronicling America (gtr)',
+    'trove': 'Trove (Australia)',
+    'europeana': 'Europeana Newspapers',
+    'ia': 'Internet Archive',
+    'txdn': 'Portal to Texas History',
+    'ddd': 'Delpher (Netherlands)',
+    'digitalnc': 'DigitalNC',
+    'panewsarchive': 'Pennsylvania Newspaper Archive',
+    'oregonnews': 'Historic Oregon Newspapers',
+    'nebnewspapers': 'Nebraska Newspapers',
+    'sbb': 'Staatsbibliothek zu Berlin',
+    'onb': 'ANNO (Austrian National Library)',
+    'finnish': 'National Library of Finland',
+    'moa': 'Making of America',
+    'gale-us': 'Gale 19th-Century U.S. Newspapers',
+    'gale-uk': 'Gale British Library Newspapers',
+    'tda': 'The Times Digital Archive',
+    'aps': 'ProQuest American Periodicals',
+}
+
+
+def collection_name(code):
+    return COLLECTION_NAMES.get(code, code)
+
+
 def extract_filters(query):
+    """Pull the filter tokens out of a query: returns (filters, the remaining text query)."""
     filters = {}
 
-    location_match = re.search(r"location:'([^']*)'", query)
-    if location_match:
-        filters['location'] = location_match.group(1)
+    m = re.search(FILTER_TOKENS['location'], query)
+    if m:
+        filters['location'] = m.group(1)
 
-    year_match = re.search(r"year:(\d{4})", query)
-    if year_match:
-        filters['year'] = int(year_match.group(1))
-    
-    
-    cluster_match = re.search(r"cluster:'(\d+)'", query)
-    if cluster_match:
-        filters['cluster'] = int(cluster_match.group(1))
+    m = re.search(FILTER_TOKENS['year'], query)
+    if m:
+        y1, y2 = int(m.group(1)), int(m.group(2) or m.group(1))
+        filters['year'] = (min(y1, y2), max(y1, y2))
 
-    id_match = re.search(r'\bid:"([^"]+)"|\bid:(\S+)', query)
-    if id_match:
-        filters['id'] = id_match.group(1) or id_match.group(2)
+    m = re.search(FILTER_TOKENS['cluster'], query)
+    if m:
+        filters['cluster'] = int(m.group(1))
+
+    m = re.search(FILTER_TOKENS['collection'], query)
+    if m:
+        filters['collection'] = m.group(1)
+
+    m = re.search(FILTER_TOKENS['access'], query)
+    if m:
+        filters['access'] = m.group(1)
+
+    m = re.search(FILTER_TOKENS['id'], query)
+    if m:
+        filters['id'] = m.group(1) or m.group(2)
 
     parsed_query = query
-    if 'location' in filters:
-        parsed_query = re.sub(r"location:'[^']*'", '', parsed_query)
-    if 'year' in filters:
-        parsed_query = re.sub(r"\s*year:\d{4}\s*", ' ', parsed_query)
-    if 'cluster' in filters:
-        parsed_query = re.sub(r"cluster:'\d+'", ' ', parsed_query)
-    if 'id' in filters:
-        parsed_query = re.sub(r'\bid:"[^"]+"|\bid:\S+', '', parsed_query)
+    for kind in filters:
+        parsed_query = re.sub(FILTER_TOKENS[kind], ' ', parsed_query)
 
-    parsed_query = parsed_query.strip()
-    parsed_query = re.sub(r'\s+(AND|OR)\s+$', '', parsed_query)
+    parsed_query = re.sub(r'\s+', ' ', parsed_query).strip()
+    parsed_query = re.sub(r'\s+(AND|OR)\s*$', '', parsed_query)
+    parsed_query = re.sub(r'^(AND|OR)\s+', '', parsed_query)
 
     return filters, parsed_query
+
+
+def _without_filter(query: str, kind: str) -> str:
+    return re.sub(r'\s+', ' ', re.sub(FILTER_TOKENS[kind], ' ', query)).strip()
+
+
+@app.template_global()
+def with_filter(query: str, kind: str, value) -> str:
+    """The query with one filter set (replacing any existing filter of that kind)."""
+    token = {
+        'location': f"location:'{value}'",
+        'year': f"year:{value}",
+        'collection': f"collection:{value}",
+        'access': f"access:{value}",
+    }[kind]
+    return f"{token} {_without_filter(query or '', kind)}".strip()
+
+
+def _filter_chips(query: str, filters: dict) -> list:
+    """Removable chips for the active filters: [{'label': ..., 'query': query without it}]."""
+    labels = {
+        'location': lambda v: f"Location: {v}",
+        'year': lambda v: f"Year: {v[0]}" if v[0] == v[1] else f"Years: {v[0]}–{v[1]}",
+        'collection': lambda v: f"Collection: {collection_name(v)}",
+        'access': lambda v: "Open access only" if v == 'open' else "Proprietary only",
+        'cluster': lambda v: f"Cluster: {v}",
+        'id': lambda v: f"ID: {v}",
+    }
+    return [{'label': labels[kind](filters[kind]), 'query': _without_filter(query, kind)}
+            for kind in ('location', 'year', 'collection', 'access', 'cluster', 'id') if kind in filters]
 
 
 
@@ -660,8 +766,8 @@ def _lccn_from_series(series: str) -> str:
     return parts[1]
 
 
-# Browser-like UA; LOC's data API (?fo=json) tolerates this, its manifest.json
-# endpoints are now behind a Cloudflare bot challenge and cannot be proxied.
+# Browser-like UA for tile.loc.gov (LOC Cloudflare-challenges browsers there, but
+# server-side fetches with this UA succeed).
 _LOC_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
@@ -758,79 +864,101 @@ def _maybe_prune_cache() -> None:
         _cache_prune_lock.release()
 
 
-def build_loc_iiif_manifest(lccn: str, date_str: str, ed: str,
-                            self_url: str = None, proxy_base: str = None) -> dict:
-    """
-    Build a IIIF Presentation v3 manifest for a Chronicling America issue from
-    LOC's item data API (?fo=json), which is still reachable, instead of LOC's
-    manifest.json (now Cloudflare-challenged). Image services point at our own
-    /loc-image proxy (proxy_base) so browsers never hit tile.loc.gov directly
-    (which challenges them). Canvas order matches page order so the existing
-    p1seq <-> canvasIndex mapping (effectiveIndex = p1seq - 1) still holds.
-    """
-    fo_url = f"https://www.loc.gov/item/{lccn}/{date_str}/ed-{ed}/?fo=json"
-    r = requests.get(fo_url, timeout=25, headers={"User-Agent": _LOC_UA})
-    r.raise_for_status()
-    data = r.json()
+_PAGE_IMAGE_NUMBER_RE = re.compile(r"^(?P<prefix>.*:)(?P<num>\d+)$")
 
+
+def _issue_canvases(pages: dict) -> list:
+    """
+    (seq, service_id, width, height) for an issue's pages, in order.
+
+    `pages` holds only pages that have a witness. NDNP numbers an issue's page images
+    consecutively (page 1 = ...:0022, page 2 = ...:0023, ...), so when the known pages
+    agree on that numbering, the gaps (and the pages before the first known one) are
+    filled in, borrowing the nearest known page's size; a page's real size only matters
+    for placing boxes, and gap pages have no witnesses. Pages after the last page with
+    a witness can't be inferred and are left out.
+    """
+    known = {}
+    for seq, page in pages.items():
+        iiif = page.get("iiif") or ""
+        if iiif.startswith(_LOC_TILE_PREFIX) and page.get("width") and page.get("height"):
+            known[seq] = (iiif[len(_LOC_TILE_PREFIX):], int(page["width"]), int(page["height"]))
+    if not known:
+        return []
+
+    numbering = set()
+    for seq, (sid, _, _) in known.items():
+        m = _PAGE_IMAGE_NUMBER_RE.match(sid)
+        numbering.add((m.group("prefix"), int(m.group("num")) - seq, len(m.group("num"))) if m else None)
+    if len(numbering) != 1 or None in numbering:
+        return [(seq, *known[seq]) for seq in sorted(known)]
+
+    prefix, offset, width_digits = numbering.pop()
     canvases = []
-    for res in data.get("resources", []):
-        for variants in res.get("files", []):
-            # Pick the variant that carries a IIIF Image API info.json + full dims.
-            img = next(
-                (v for v in variants
-                 if v.get("info") and v.get("width") and v.get("height")),
-                None,
-            )
-            if not img:
-                continue
-            info_url = img["info"]                          # .../iiif/{service_id}/info.json
-            tile_base = info_url.rsplit("/info.json", 1)[0]  # .../iiif/{service_id}
-            if proxy_base and info_url.startswith(_LOC_TILE_PREFIX):
-                service_id = info_url[len(_LOC_TILE_PREFIX):].rsplit("/info.json", 1)[0]
-                image_base = f"{proxy_base}/{service_id}"
-            else:
-                image_base = tile_base
-            w = int(img["width"])
-            h = int(img["height"])
-            canvas_id = f"{tile_base}/canvas"
-            canvases.append({
-                "id": canvas_id,
-                "type": "Canvas",
-                "width": w,
-                "height": h,
+    for seq in range(1, max(known) + 1):
+        if seq in known:
+            canvases.append((seq, *known[seq]))
+            continue
+        if offset + seq < 0:
+            continue
+        nearest = min(known, key=lambda k: abs(k - seq))
+        _, w, h = known[nearest]
+        canvases.append((seq, f"{prefix}{str(offset + seq).zfill(width_digits)}", w, h))
+    return canvases
+
+
+def build_issue_manifest(lccn: str, date_str: str, ed: str, self_url: str, proxy_base: str):
+    """
+    IIIF Presentation v3 manifest for a Chronicling America issue, built from our own
+    index (each witness stores its page's IIIF service id, p1iiif, and pixel size).
+    LOC's item API (?fo=json) rate-limits this server (HTTP 429), so we no longer call it.
+    Each canvas carries `vt_seq`, the issue page number the viewer uses to look up boxes.
+    Image services point at our /loc-image proxy (browsers can't reach tile.loc.gov).
+    Returns None if the index has no pages for the issue.
+    """
+    title, pages = es.get_issue_pages(f"/lccn/{lccn}", date_str, ed)
+    canvases = []
+    for seq, service_id, w, h in _issue_canvases(pages):
+        canvas_id = f"{_LOC_TILE_PREFIX}{service_id}/canvas"
+        image_base = f"{proxy_base}/{service_id}"
+        canvases.append({
+            "id": canvas_id,
+            "type": "Canvas",
+            "label": {"none": [f"Page {seq}"]},
+            "vt_seq": seq,
+            "width": w,
+            "height": h,
+            "items": [{
+                "id": f"{canvas_id}/page",
+                "type": "AnnotationPage",
                 "items": [{
-                    "id": f"{canvas_id}/page",
-                    "type": "AnnotationPage",
-                    "items": [{
-                        "id": f"{canvas_id}/page/anno",
-                        "type": "Annotation",
-                        "motivation": "painting",
-                        "target": canvas_id,
-                        "body": {
-                            "id": f"{image_base}/full/full/0/default.jpg",
-                            "type": "Image",
-                            "format": "image/jpeg",
-                            "width": w,
-                            "height": h,
-                            "service": [{
-                                "id": image_base,
-                                "type": "ImageService2",
-                                "profile": "http://iiif.io/api/image/2/level2.json",
-                            }],
-                        },
-                    }],
+                    "id": f"{canvas_id}/page/anno",
+                    "type": "Annotation",
+                    "motivation": "painting",
+                    "target": canvas_id,
+                    "body": {
+                        "id": f"{image_base}/full/full/0/default.jpg",
+                        "type": "Image",
+                        "format": "image/jpeg",
+                        "width": w,
+                        "height": h,
+                        "service": [{
+                            "id": image_base,
+                            "type": "ImageService2",
+                            "profile": "http://iiif.io/api/image/2/level2.json",
+                        }],
+                    },
                 }],
-            })
-
+            }],
+        })
     if not canvases:
-        raise ValueError(f"No canvases built from {fo_url}")
-
+        return None
+    label = " ".join(x for x in [(title or lccn).rstrip("."), date_str] if x)
     return {
         "@context": "http://iiif.io/api/presentation/3/context.json",
-        "id": self_url or fo_url,
+        "id": self_url,
         "type": "Manifest",
-        "label": {"none": [f"{lccn} {date_str} ed-{ed}"]},
+        "label": {"none": [label]},
         "items": canvases,
     }
 
@@ -838,14 +966,12 @@ def build_loc_iiif_manifest(lccn: str, date_str: str, ed: str,
 @app.get("/ca-manifest/<lccn>/<date>/<ed>.json")
 def ca_manifest(lccn, date, ed):
     """
-    Serve a self-hosted IIIF manifest for a Chronicling America issue.
-
-    The built manifest is disk-cached: LOC's ?fo=json can take tens of seconds
-    when throttled, so we build it once per issue and reuse it thereafter. The cached
-    copy holds a placeholder instead of our hostname (see _BASE_PLACEHOLDER).
+    Serve a self-hosted IIIF manifest for a Chronicling America issue, built from our
+    index and disk-cached. The cached copy holds a placeholder instead of our hostname
+    (see _BASE_PLACEHOLDER).
     """
     cache_file = _LOC_IMAGE_CACHE / (
-        hashlib.sha256(f"manifest-v2:{lccn}:{date}:{ed}".encode("utf-8")).hexdigest()
+        hashlib.sha256(f"manifest-v3:{lccn}:{date}:{ed}".encode("utf-8")).hexdigest()
         + ".manifest.json"
     )
 
@@ -853,21 +979,61 @@ def ca_manifest(lccn, date, ed):
     manifest_text = cached.decode("utf-8") if cached else None
 
     if manifest_text is None:
-        try:
-            self_url = _BASE_PLACEHOLDER + url_for("ca_manifest", lccn=lccn, date=date, ed=ed)
-            proxy_base = f"{_BASE_PLACEHOLDER}/loc-image"
-            manifest_text = json.dumps(build_loc_iiif_manifest(lccn, date, ed, self_url, proxy_base))
-            _cache_put(cache_file, manifest_text.encode("utf-8"))
-        except Exception as e:
-            resp = make_response(jsonify({"error": f"manifest build failed: {e}"}), 502)
+        self_url = _BASE_PLACEHOLDER + url_for("ca_manifest", lccn=lccn, date=date, ed=ed)
+        manifest = build_issue_manifest(lccn, date, ed, self_url, f"{_BASE_PLACEHOLDER}/loc-image")
+        if manifest is None:
+            resp = make_response(jsonify({"error": "no pages for this issue in the index"}), 404)
             resp.headers["Access-Control-Allow-Origin"] = "*"
             return resp
+        manifest_text = json.dumps(manifest)
+        _cache_put(cache_file, manifest_text.encode("utf-8"))
 
     resp = make_response(manifest_text.replace(_BASE_PLACEHOLDER, _external_base()))
     resp.headers["Content-Type"] = "application/json"
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Cache-Control"] = "public, max-age=86400"
     return resp
+
+
+# When tile.loc.gov says "slow down" (429/503), stop asking for a while instead of
+# retrying into a longer block; cached tiles keep being served.
+_loc_backoff_until = 0.0
+_LOC_BACKOFF_DEFAULT = 300
+_LOC_BACKOFF_MAX = 3600
+
+
+def _loc_backoff_remaining() -> int:
+    return max(0, int(_loc_backoff_until - time.time()))
+
+
+def _note_loc_throttle(resp) -> None:
+    global _loc_backoff_until
+    try:
+        wait = int(resp.headers.get("Retry-After", _LOC_BACKOFF_DEFAULT))
+    except (TypeError, ValueError):
+        wait = _LOC_BACKOFF_DEFAULT
+    _loc_backoff_until = time.time() + min(max(wait, 30), _LOC_BACKOFF_MAX)
+    app.logger.warning("tile.loc.gov returned %s; pausing LOC requests for %ss", resp.status_code, wait)
+
+
+def _loc_unavailable():
+    resp = make_response(jsonify({"error": "LOC image server is rate-limiting us; try again shortly"}), 503)
+    resp.headers["Retry-After"] = str(_loc_backoff_remaining() or _LOC_BACKOFF_DEFAULT)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def _fetch_loc(url: str, headers: dict, timeout: int):
+    """GET from tile.loc.gov; returns the response, or None while throttled/after a 429."""
+    if _loc_backoff_remaining():
+        return None
+    r = requests.get(url, timeout=timeout, headers=headers)
+    if r.status_code in (429, 503):
+        _note_loc_throttle(r)
+        return None
+    r.raise_for_status()
+    return r
 
 
 @app.get("/loc-image/<path:rest>")
@@ -899,8 +1065,9 @@ def loc_image(rest):
                 info = None
         if info is None:
             try:
-                r = requests.get(upstream, timeout=25, headers=headers)
-                r.raise_for_status()
+                r = _fetch_loc(upstream, headers, 25)
+                if r is None:
+                    return _loc_unavailable()
                 info = r.json()
                 _cache_put(info_cache, json.dumps(info).encode("utf-8"))
             except Exception as e:
@@ -926,10 +1093,11 @@ def loc_image(rest):
         ctype = (_read_cache(type_file) or b"image/jpeg").decode("utf-8", "replace")
     else:
         try:
-            r = requests.get(upstream, timeout=30, headers=headers)
-            r.raise_for_status()
+            r = _fetch_loc(upstream, headers, 30)
         except Exception:
             abort(502)
+        if r is None:
+            return _loc_unavailable()
         data = r.content
         ctype = r.headers.get("Content-Type", "image/jpeg")
         _cache_put(type_file, ctype.encode("utf-8"))   # type first: a tile never lacks its type
@@ -941,6 +1109,88 @@ def loc_image(rest):
     resp.headers["Cache-Control"] = "public, max-age=604800, immutable"
     return resp
 
+
+_PAGE_IMAGE_RE = re.compile(
+    r"^(service:[^/]+)/(?:pct:([\d.]+),([\d.]+),([\d.]+),([\d.]+)/)?")
+
+
+def _thumbnail_url(doc: dict, width: int = 300):
+    """
+    A small clipping of a witness, via our image proxy, or None for non-LOC images: a 4:5
+    portrait starting at the top-left of the text, so short texts show what follows them
+    and column-long ones are cut, like a newspaper clipping.
+
+    Uses the text's own box (p1x/p1y/p1w/p1h) as a percentage of p1width/p1height, which
+    may be on a different pixel scale from the IIIF image (the viewer rescales the same
+    way); falls back to page_image's pct region, which is often the whole column.
+    """
+    page_image = doc.get("page_image") or ""
+    if not page_image.startswith(_LOC_TILE_PREFIX):
+        return None
+    m = _PAGE_IMAGE_RE.match(page_image[len(_LOC_TILE_PREFIX):])
+    if not m:
+        return None
+    service_id = m.group(1)
+    page_w, page_h = doc.get("p1width"), doc.get("p1height")
+    box = [doc.get(k) for k in ("p1x", "p1y", "p1w", "p1h")]
+    if page_w and page_h and all(isinstance(v, (int, float)) for v in box) and box[2] > 0:
+        x, y, w = 100.0 * box[0] / page_w, 100.0 * box[1] / page_h, 100.0 * box[2] / page_w
+    elif m.group(2):
+        x, y, w = (float(v) for v in m.group(2, 3, 4))
+    else:
+        return None
+    if not (0 <= x < 100 and 0 <= y < 100 and w > 0):
+        return None
+    w = min(w, 100.0 - x)
+    aspect = float(page_w) / float(page_h) if page_w and page_h else 0.75
+    h = min(w * 1.25 * aspect, 100.0 - y)
+    region = "pct:" + ",".join(f"{v:.4f}".rstrip("0").rstrip(".") for v in (x, y, w, h))
+    return url_for("loc_image", rest=f"{service_id}/{region}/{width},/0/default.jpg")
+
+
+@app.get("/cluster-preview/<int(signed=True):cluster_id>.json")
+def cluster_preview(cluster_id):
+    """
+    For the document viewer's side panel: how widely a text was reprinted, plus up to four
+    of its earliest open Chronicling America reprints with thumbnail crops. `exclude` is
+    the witness being viewed.
+    """
+    exclude = request.args.get("exclude") or None
+    data = es.cluster_preview(cluster_id, exclude, size=24)
+
+    # Prefer witnesses whose text box is tight (under half the page tall): their
+    # thumbnails show the text itself, not a whole column. Date order within each group.
+    def tight(d):
+        h, page_h = d.get("p1h"), d.get("p1height")
+        return bool(h and page_h and h <= 0.5 * page_h)
+    candidates = [d for d in data["samples"] if tight(d)] + [d for d in data["samples"] if not tight(d)]
+
+    samples, seen = [], set()
+    for d in candidates:
+        thumb = _thumbnail_url(d)
+        paper_day = (d.get("source"), (d.get("date") or "")[:10])
+        if not thumb or paper_day in seen:      # one clipping per paper and day
+            continue
+        seen.add(paper_day)
+        samples.append({
+            "source": d.get("source"),
+            "place": d.get("placeOfPublication"),
+            "date": (d.get("date") or "")[:10],
+            "thumb": thumb,
+            "doc_url": url_for("get_document", id=d["_es_id"]),
+        })
+        if len(samples) == 4:
+            break
+    samples.sort(key=lambda s: s["date"])
+    resp = jsonify({
+        "cluster_id": cluster_id,
+        "witnesses": data["witnesses"],
+        "newspapers": data["newspapers"],
+        "samples": samples,
+        "cluster_url": url_for("get_cluster", cluster_id=cluster_id, focus=exclude),
+    })
+    resp.headers["Cache-Control"] = "public, max-age=3600"
+    return resp
 
 
 def make_annotation(canvas_id, uniq, coords_px, label="Annotation", cluster=None, href=None):
@@ -1108,7 +1358,7 @@ def annotations_for_doc(doc_id):
 
         anno = make_annotation(
             current_canvas_id,
-            f"box-{seq}-{i}",
+            f"c{cluster_id}-box-{seq}-{i}",
             coords,
             label=box.get("label") or "Citation",
             cluster={"id": cluster_id, "count": cluster_count},

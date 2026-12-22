@@ -19,6 +19,17 @@
       </button>
     </div>
   </form>
+  <details class="search-tips mb-3">
+    <summary>Search tips</summary>
+    <ul class="small mt-2 mb-0">
+      <li><code>raven</code> finds texts containing the word; <code>"temperance pledge"</code> finds the exact phrase.</li>
+      <li>Words are combined with AND. Use <code>OR</code>, <code>NOT</code> (or <code>-word</code>) and parentheses for alternatives and exclusions.</li>
+      <li><code>temper*</code> matches words starting with "temper" (at least three letters before <code>*</code>); <code>wom?n</code> matches any one letter.</li>
+      <li><code>pledge~1</code> also matches words one letter off, such as the OCR error "pledgc" (the first two letters must match).</li>
+      <li>Filters: <code>year:1850</code> or <code>year:1840-1860</code>, <code>location:'Ohio'</code>, <code>collection:trove</code>, <code>access:open</code>, <code>cluster:'1234'</code>. The lists beside the results add these for you, and the × on each filter removes it.</li>
+      <li>If a search can't be read as advanced syntax (for example an unclosed quote), we search for its words instead.</li>
+    </ul>
+  </details>
     {% if notice %}
         <div class="alert alert-info mt-2" role="status">{{ notice }}</div>
     {% endif %}
@@ -28,6 +39,7 @@
         <div class="row mb-3">
             <div class="col-2 mt-2">
     <p><a href="javascript:history.back(1)">← Back</a></p>
+    <p class="small text-muted mb-2">Numbers are matching reprints.</p>
 
     <div class="accordion" id="facetAccordion">
         {% for agg in aggs %}
@@ -47,11 +59,33 @@
                     <div class="accordion-body">
                         {% if agg|lower == 'location' %}
                             {% for key, count in aggs[agg].items() %}
+                                {% if loop.index == 11 %}<details class="mt-1"><summary class="small">Show all {{ loop.length }}</summary>{% endif %}
                                 <form method="GET">
-                                    <input type="hidden" name="query" value="{{ agg|lower }}:'{{ key }}' {{ query }}">
+                                    <input type="hidden" name="query" value="{{ with_filter(query, 'location', key) }}">
                                     <input type="hidden" name="sort_by" value="{{ sort_by }}">
-                                    <button type="submit" class="btn btn-link btn-sm"{% if aggs[agg]|length == 1 %} disabled{% endif %}>
-                                        {{ key }} ({{ count }})
+                                    <button type="submit" class="btn btn-link btn-sm text-start"{% if aggs[agg]|length == 1 %} disabled{% endif %}>
+                                        {{ key }} ({{ "{:,}".format(count) }})
+                                    </button>
+                                </form>
+                                {% if loop.last and loop.length > 10 %}</details>{% endif %}
+                            {% endfor %}
+                        {% elif agg|lower == 'collection' %}
+                            {% for key, count in aggs[agg].items() %}
+                                <form method="GET">
+                                    <input type="hidden" name="query" value="{{ with_filter(query, 'collection', key) }}">
+                                    <input type="hidden" name="sort_by" value="{{ sort_by }}">
+                                    <button type="submit" class="btn btn-link btn-sm text-start"{% if aggs[agg]|length == 1 %} disabled{% endif %}>
+                                        {{ collection_names.get(key, key) }} ({{ "{:,}".format(count) }})
+                                    </button>
+                                </form>
+                            {% endfor %}
+                        {% elif agg|lower == 'access' %}
+                            {% for key, count in aggs[agg].items() %}
+                                <form method="GET">
+                                    <input type="hidden" name="query" value="{{ with_filter(query, 'access', 'open' if key == 'true' else 'proprietary') }}">
+                                    <input type="hidden" name="sort_by" value="{{ sort_by }}">
+                                    <button type="submit" class="btn btn-link btn-sm text-start"{% if aggs[agg]|length == 1 %} disabled{% endif %}>
+                                        {{ 'Open access' if key == 'true' else 'Proprietary' }} ({{ "{:,}".format(count) }})
                                     </button>
                                 </form>
                             {% endfor %}
@@ -68,16 +102,16 @@
 
                             {% for decade, data in decades.items() %}
                                 <button class="btn btn-link text-start w-100" type="button" data-bs-toggle="collapse" data-bs-target="#collapse-{{ decade|replace(' ', '_') }}" aria-expanded="false" aria-controls="collapse-{{ decade|replace(' ', '_') }}">
-                                    {{ decade }} ({{ data['count'] }})
+                                    {{ decade }} ({{ "{:,}".format(data['count']) }})
                                 </button>
                                 <div class="collapse" id="collapse-{{ decade|replace(' ', '_') }}">
                                     <div class="ms-3">
                                         {% for year, count in data['years'] %}
                                             <form method="GET">
-                                                <input type="hidden" name="query" value="{{ agg|lower }}:{{ year }} {{ query }}">
+                                                <input type="hidden" name="query" value="{{ with_filter(query, 'year', year) }}">
                                                 <input type="hidden" name="sort_by" value="{{ sort_by }}">
                                                 <button type="submit" class="btn btn-link btn-sm">
-                                                    {{ year }} ({{ count }})
+                                                    {{ year }} ({{ "{:,}".format(count) }})
                                                 </button>
                                             </form>
                                         {% endfor %}
@@ -92,9 +126,21 @@
     </div>
 </div>
             <div class="col-10">
+                {% if chips %}
+                <div class="filter-chips mb-2" aria-label="Active filters">
+                    {% for chip in chips %}
+                    <a class="badge rounded-pill text-bg-light border text-decoration-none me-1"
+                       href="{{ url_for('handle_search', query=chip.query, sort_by=sort_by) }}"
+                       title="Remove this filter">{{ chip.label }} <span aria-hidden="true">&times;</span><span class="visually-hidden"> (remove filter)</span></a>
+                    {% endfor %}
+                </div>
+                {% endif %}
                 <div class="row mb-3">
                     <div class="col-sm-auto my-auto">
-                        Showing clusters {{ from_ + 1 }}-{{ from_ + clusters_results|length }} of {{ cluster_total }} ({{ total }} total reprints).
+                        Showing clusters {{ from_ + 1 }}-{{ from_ + clusters_results|length }} of {{ "{:,}".format(cluster_total) }} ({{ "{:,}".format(total) }} total reprints).
+                        {% if cluster_estimate > max_clusters %}
+                        <br><span class="small text-muted">This search matches about {{ "{:,}".format(cluster_estimate) }} clusters. Only the {{ "{:,}".format(max_clusters) }} with the most matching reprints are listed, and sorting applies to those.</span>
+                        {% endif %}
                     </div>
                     {% if from_ > 0 %}
                         <div class="col-sm-auto my-auto">
@@ -114,6 +160,11 @@
                           Sort By
                         </button>
                         <div class="dropdown-menu" aria-labelledby="dropdownMenuButton">
+                            <form method="GET" action="{{ url_for('handle_search') }}">
+                                <input type="hidden" name="query" value="{{ query }}">
+                                <input type="hidden" name="sort_by" value="best">
+                                <button type="submit" class="dropdown-item">Best Match</button>
+                            </form>
                             <form method="GET" action="{{ url_for('handle_search') }}">
                                 <input type="hidden" name="query" value="{{ query }}">
                                 <input type="hidden" name="sort_by" value="min_year">

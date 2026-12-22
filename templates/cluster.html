@@ -41,12 +41,12 @@
         </h2>
         <p class="text-center">
 
-            <b>{{ date[index] }} |
+            <b>{{ date[index] }}{% if place[index] %} |
                 {% if coverage[index] %}
                     <a href="{{ coverage[index] }}" target="_blank">{{ place[index] }}</a>
                 {% else %}
                     {{ place[index] }}
-                {% endif %}
+                {% endif %}{% endif %}
 
 
                 {% if uid[index] and open[index] == "true" %}

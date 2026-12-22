@@ -106,6 +106,30 @@ def main():
         resp, body = get("/", query_string={"query": q})
         check(f"query {q!r} is handled (not a 500)", resp.status_code in (200, 400), f"status {resp.status_code}")
 
+    # ---- Phase 3: honest totals, filters, chips, sorting --------------------------
+    resp, body = get("/?query=temperance+pledge")
+    m = re.search(rb"\(([\d,]+) total reprints", body)
+    total_shown = int(m.group(1).replace(b",", b"")) if m else 0
+    check("search totals aren't capped at 10,000", total_shown > 10000, f"{total_shown:,} shown")
+    check("search page has search tips", b"Search tips" in body)
+
+    for q, chip in [("year:1840-1860 raven", "Years: 1840–1860"),
+                    ("collection:trove raven", "Collection: Trove (Australia)"),
+                    ("access:open raven", "Open access only")]:
+        resp, body = get("/", query_string={"query": q})
+        check(f"filter {q.split()[0]!r} applies and shows a removable chip",
+              resp.status_code == 200 and f">{chip} <span".encode() in body and b"Showing clusters" in body,
+              f"status {resp.status_code}")
+
+    resp, body = get("/?query=raven")
+    check("broad search explains the 10,000-cluster limit", b"matches about" in body)
+    resp, body = get("/?query=raven&sort_by=best")
+    check("best-match sort works", resp.status_code == 200 and b"Showing clusters" in body,
+          f"status {resp.status_code}")
+
+    resp, body = get("/about")
+    check("about page documents the search syntax", b'id="search-syntax"' in body)
+
     # ---- Highlighting / escaping ----------------------------------------------
     hl = str(app_module.highlight_filter("<script>alert(1)</script> The Raven's wing", "raven"))
     check("highlight escapes OCR markup", "&lt;script&gt;" in hl and "<script>" not in hl, hl[:80])
@@ -167,7 +191,8 @@ def main():
     resp, body = get(f"/document/{ca_id}")
     check("CA document page loads Mirador", resp.status_code == 200 and b"mirador.min.js" in body,
           f"status {resp.status_code}")
-    manifest = re.search(rb"locManifestRaw = `([^`]*)`", body)
+    check("CA document page has the reprint panel", b'id="reprint-gallery"' in body)
+    manifest = re.search(rb'const locManifestUrl = "([^"]+)"', body)
 
     # ---- Viewer endpoints --------------------------------------------------------
     resp, body = get(f"/page-reprints/{ca_id}.json?seq={ca_seq}")
@@ -184,6 +209,24 @@ def main():
 
     resp, body = get(f"/annotations/{ca_id}.json?canvasId=test&seq={ca_seq}&canvas_w=1000&canvas_h=1500")
     check("annotations respond", resp.status_code == 200, f"status {resp.status_code}")
+    ids = [a.get("id", "") for a in (resp.get_json(silent=True) or {}).get("items", [])]
+    check("annotation ids name their cluster", ids and all("#anno-c" in i or "#anno-pct" in i for i in ids),
+          f"{len(ids)} boxes")
+
+    # Manifests come from our index (LOC's item API rate-limits the server).
+    resp, body = get("/ca-manifest/sn89055016/1863-10-20/1.json")
+    pages = [c.get("vt_seq") for c in (resp.get_json(silent=True) or {}).get("items", [])]
+    check("CA manifest is built from the index", resp.status_code == 200 and pages == [1, 2, 3, 4],
+          f"status {resp.status_code}, pages {pages}")
+
+    resp, body = get(f"/cluster-preview/{BIG_CLUSTER}.json?exclude={ca_id}")
+    preview = resp.get_json(silent=True) or {}
+    samples = preview.get("samples", [])
+    check("reprint panel data",
+          resp.status_code == 200 and preview.get("witnesses") == total and 0 < len(samples) <= 4
+          and all(x["thumb"].startswith("/loc-image/service:") for x in samples)
+          and all(ca_id not in x["doc_url"] for x in samples),
+          f"status {resp.status_code}, {len(samples)} samples")
 
     resp, body = get(f"/annotations/{ca_id}.json?canvasId=test&seq={ca_seq}&canvas_w=abc&canvas_h=1500")
     check("bad canvas size is not a 500", resp.status_code != 500, f"status {resp.status_code}")

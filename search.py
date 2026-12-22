@@ -148,6 +148,65 @@ class Search:
         ], "minimum_should_match": 1}}
         return self._boxes({"bool": {"must": [slow] + seq_filter}}, size, include_text)
 
+    def get_issue_pages(self, series: str, date: str, ed: str):
+        """
+        Pages of one newspaper issue that have at least one witness, as
+        (newspaper title, {p1seq: {"iiif": p1iiif, "width": p1width, "height": p1height}}).
+        Used to build IIIF manifests without LOC's item API.
+        """
+        resp = self.search(body={
+            "size": 0,
+            "query": {"bool": {"filter": [
+                {"term": {"series.keyword": series}},
+                {"term": {"date": date}},
+                {"term": {"ed.keyword": str(ed)}},
+            ]}},
+            "aggs": {"pages": {
+                "terms": {"field": "p1seq", "size": 500},
+                "aggs": {"page": {"top_hits": {
+                    "size": 1, "_source": ["p1iiif", "p1width", "p1height", "source"],
+                }}},
+            }},
+        })
+        title, pages = None, {}
+        for bucket in resp["aggregations"]["pages"]["buckets"]:
+            hits = bucket["page"]["hits"]["hits"]
+            if not hits:
+                continue
+            s = hits[0]["_source"]
+            title = title or s.get("source")
+            pages[int(bucket["key"])] = {"iiif": s.get("p1iiif"), "width": s.get("p1width"),
+                                         "height": s.get("p1height")}
+        return title, pages
+
+    def cluster_preview(self, cluster_value, exclude_id: str | None = None, size: int = 12) -> dict:
+        """
+        Counts for a whole cluster plus its earliest open Chronicling America witnesses
+        (those have LOC page images we can show as thumbnails), excluding one witness.
+        """
+        post_filter = {"bool": {
+            "filter": [{"terms": {"corpus.keyword": ["ca", "ca-new", "acdc"]}},
+                       {"term": {"open.keyword": "true"}}],
+            "must_not": [{"ids": {"values": [exclude_id]}}] if exclude_id else [],
+        }}
+        resp = self.search(body={
+            "size": size,
+            "query": {"term": {"cluster": cluster_value}},
+            "post_filter": post_filter,
+            "_source": ["source", "placeOfPublication", "date", "page_image",
+                        "p1x", "p1y", "p1w", "p1h", "p1width", "p1height"],
+            "sort": [{"date": "asc"}, "_doc"],
+            "aggs": {
+                "witnesses": {"value_count": {"field": "cluster"}},
+                "newspapers": {"cardinality": {"field": "source.keyword", "precision_threshold": 3000}},
+            },
+        })
+        return {
+            "witnesses": int(resp["aggregations"]["witnesses"]["value"]),
+            "newspapers": int(resp["aggregations"]["newspapers"]["value"]),
+            "samples": [{**hit["_source"], "_es_id": hit["_id"]} for hit in resp["hits"]["hits"]],
+        }
+
     # ---- Clusters -------------------------------------------------------------
 
     def retrieve_cluster(self, cluster_value, from_: int = 0, size: int = 500):

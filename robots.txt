@@ -5,4 +5,5 @@ Disallow: /annotations/
 Disallow: /page-reprints/
 Disallow: /loc-image/
 Disallow: /ca-manifest/
+Disallow: /cluster-preview/
 Crawl-delay: 5
